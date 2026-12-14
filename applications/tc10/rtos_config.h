@@ -8,11 +8,17 @@
  * the optional bookkeeping switched off.
  */
 
+#if defined(TC10_START) && TC10_START    /* -DTC10_START=1: the rtos_startTask rows (a slot more, dynamic tasks) */
+# define TC10_START_SLOT        1
+# define RTOS_CFG_DYNAMIC_TASKS 1
+#else
+# define TC10_START_SLOT        0
+#endif
 #if defined(RTOS_CFG_SMP) && RTOS_CFG_SMP
-# define RTOS_CFG_NUM_TASKS     4       /* plus the helper on core 1 */
+# define RTOS_CFG_NUM_TASKS     (4 + TC10_START_SLOT)   /* plus the helper on core 1 */
 # define RTOS_CFG_SMP_AFFINITY  1
 #else
-# define RTOS_CFG_NUM_TASKS     3
+# define RTOS_CFG_NUM_TASKS     (3 + TC10_START_SLOT)
 #endif
 #define RTOS_CFG_TICK_HZ        1000ul
 #define RTOS_CFG_TICK_BITS      32

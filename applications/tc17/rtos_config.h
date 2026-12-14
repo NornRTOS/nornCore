@@ -14,4 +14,8 @@
 #define RTOS_CFG_RUNTIME_STATS  2
 #define RTOS_CFG_SMP            1
 #define RTOS_CFG_SMP_AFFINITY   1
+#if defined(RTOS_CFG_RR_SLOTS)  &&  RTOS_CFG_RR_SLOTS   /* -DRTOS_CFG_RR_SLOTS=1: two more members of the low slot */
+# define RTOS_CFG_NUM_EXTRA_TASKS 2
+# define RTOS_CFG_RR_MAX_GROUP    4
+#endif
 #endif  /* RTOS_CONFIG_INCLUDED */

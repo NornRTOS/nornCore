@@ -73,6 +73,19 @@
    unlock; off, the kernel is the static one. */
 #define RTOS_CFG_DYNAMIC_TASKS  0
 
+/* 1: a priority is a slot that several tasks may share, served round robin by time slice
+   (rtos_createTaskInSlot, RTOS_TASK_IN_SLOT, rtos_setTimeSlice, rtos_yield), and the task
+   count may exceed 31: the members beyond the first get ids RTOS_CFG_NUM_TASKS + 1 and
+   up. A turn does not end while the member holds a mutex, so the ceiling protocol holds
+   within a slot. Off: nothing of it is compiled (README "Slots"). */
+#define RTOS_CFG_RR_SLOTS       0
+/* With RTOS_CFG_RR_SLOTS: tasks beyond the first member of each slot, one TCB each; at
+   most 253 tasks in all. */
+#define RTOS_CFG_NUM_EXTRA_TASKS 0
+/* With RTOS_CFG_RR_SLOTS: members per slot at most, the first included. Bounds the search
+   for the member a hand-over wakes. */
+#define RTOS_CFG_RR_MAX_GROUP   8
+
 /** Optional: a function void f(void) called in every idle loop iteration. Source builds
     only; without it the kernel calls the weak function rtos_idleHook, which a binary
     (SDK) application overrides instead. */
@@ -146,7 +159,8 @@
     section. Costs one spinlock per critical section; off, nothing is compiled. */
 /* #define RTOS_CFG_SMP         1 */
 /** With SMP: rtos_setAffinity() restricts a task to some cores (a driver whose interrupt
-    lives on one core). One AND per scheduling decision when on. */
+    lives on one core); with RTOS_CFG_RR_SLOTS the whole slot. One AND per scheduling
+    decision when on. */
 /* #define RTOS_CFG_SMP_AFFINITY 1 */
 
 #endif  /* RTOS_CONFIG_INCLUDED */

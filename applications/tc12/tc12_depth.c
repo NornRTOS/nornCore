@@ -33,6 +33,10 @@
 #include "board.h"
 #include "testresult.h"
 
+#ifndef TC12_START
+# define TC12_START 0
+#endif
+
 #define TASK_WAKE       6
 #define TASK_D          5
 #define TASK_C          4
@@ -79,6 +83,41 @@ static uint32_t _used[NUM_PHASES][NUM_DEPTHS];
 /* Entry latency of the probe while the deep task spins at the bottom (phases B and D),
    in application timer counts: min, max and sum per phase and depth. */
 static volatile uint8_t _curPhase = 0xFF, _curDepth;
+
+#if TC12_START
+/* -DTC12_START=1: during phases B and D a task above the chain starts a task with a 1 KB
+   stack and reaps it, over and over (RTOS_CFG_DYNAMIC_TASKS): with RTOS_CFG_STACK_CHECK the
+   stack is filled inside the start, and the probe's entry latency shows how long that keeps
+   interrupts off. The limit on the entry latency is not applied: the figure is the result. */
+# define TASK_STARTER   7
+# define TASK_STARTED   8
+# define START_STACK    1024u
+static uint8_t _stackStarter[STACK_OTHER];
+static uint8_t _stackStarted[START_STACK] __attribute__((aligned(RTOS_PORT_STACK_ALIGN)));
+static volatile uint32_t _starts;
+static void startedTask(void *arg) { (void)arg; rtos_exit(); }
+static void taskStarter(void *arg)
+{
+    (void)arg;
+    for(;;)
+    {
+        /* While the chain spins at the bottom: a burst of starts and reaps, then a tick
+           for the chain (it counts cycles, so its spin takes longer in wall time), so that
+           a good share of the probes lands inside a start. */
+        if(_curPhase == PHASE_B  ||  _curPhase == PHASE_D)
+        {
+            unsigned n;
+            for(n = 0; n < 20u; ++n)
+                if(rtos_startTask(TASK_STARTED, startedTask, NULL, _stackStarted, sizeof _stackStarted) == RTOS_OK)
+                {
+                    ++ _starts;
+                    (void)rtos_reapTask(TASK_STARTED);
+                }
+        }
+        rtos_delay(1);
+    }
+}
+#endif
 #if defined(BOARD_IS_ESP32)  &&  BOARD_IS_ESP32
 /* Spike attribution: for every probe whose entry latency exceeds SPIKE_COUNTS, the
    cycles between the last tick boundary (CCOMPARE0 grid) and the probe's entry. A spike
@@ -318,7 +357,10 @@ static void taskScript(void *arg)
     tc_expectRange("woken", _woken, 100, 0xFFFFFFFFul);
     tc_expectRange("perFrame", perFrame, 1, 128);
     tc_expectRange("overheadMax", overheadMax, 1, RTOS_PORT_MIN_STACK);
-#if defined(BOARD_IS_ESP32)  &&  BOARD_IS_ESP32  &&  !defined(TC12_SPIN_CALLS)  &&  TC_TOLERANCE_PERMILLE <= 10u
+#if TC12_START
+    uart_puts("\r\n  starts under the probe: "); uart_putU32(_starts);
+#endif
+#if defined(BOARD_IS_ESP32)  &&  BOARD_IS_ESP32  &&  !defined(TC12_SPIN_CALLS)  &&  TC_TOLERANCE_PERMILLE <= 10u  &&  !TC12_START
     /* The interrupt entry must not depend on the depth of the interrupted chain: the
        per depth averages within 10 % of each other, and no entry beyond 1.4 us (the
        typical is 0.85 us, a probe served right behind a tick handler 1.15 us). On the
@@ -363,6 +405,9 @@ int main(void)
     rtos_createTask(TASK_C, taskPhase, (void *)(uintptr_t)PHASE_C, _stacks[PHASE_C], STACK_DEEP);
     rtos_createTask(TASK_D, taskPhase, (void *)(uintptr_t)PHASE_D, _stacks[PHASE_D], STACK_DEEP);
     rtos_createTask(TASK_SCRIPT, taskScript, NULL, _stackScript, sizeof(_stackScript));
+#if TC12_START
+    rtos_createTask(TASK_STARTER, taskStarter, NULL, _stackStarter, sizeof(_stackStarter));
+#endif
     board_appTimerStart(IRQ_HZ);
     rtos_start();
     return 0;

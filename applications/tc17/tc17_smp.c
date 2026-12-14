@@ -17,6 +17,11 @@
  * task's cores per phase, the low task on both cores, at least two tasks at work at the
  * same time, the mutex counter adding up, the loads within range, and the wake-up across
  * the cores within a reasonable time.
+ *
+ * Built with -DRTOS_CFG_RR_SLOTS=1 (rtos_config.h adds two extra tasks) the low slot has
+ * three members, ids 1, 4 and 5, with a slice of 2 ms: the kernel's dequeue on dispatch
+ * (rr-slots plan §15) must run them on both cores, two at a time when both cores are free
+ * of the higher tasks, and share the slot between them.
  */
 
 #include "rtos.h"
@@ -27,6 +32,11 @@
 #define TASK_LOW        1
 #define TASK_MID        2
 #define TASK_HIGH       3
+#if RTOS_CFG_RR_SLOTS
+# define TASK_LOW_B     4                               /* the low slot's other members */
+# define TASK_LOW_C     5
+# define LOW_SLICE      RTOS_MS(2)
+#endif
 
 #define APPL_IRQ_HZ     200ul
 #if !BOARD_APP_TIMER_HZ_IS_EXACT(APPL_IRQ_HZ)
@@ -45,6 +55,11 @@
 RTOS_STACK(_stackLow, RTOS_STACK_DEFAULT);
 RTOS_STACK(_stackMid, RTOS_STACK_DEFAULT);
 RTOS_STACK(_stackHigh, RTOS_STACK_DEFAULT);
+#if RTOS_CFG_RR_SLOTS
+RTOS_STACK(_stackLowB, RTOS_STACK_DEFAULT);
+RTOS_STACK(_stackLowC, RTOS_STACK_DEFAULT);
+static volatile uint32_t _lowInside, _maxLowInside;     /* members of the low slot at work at once */
+#endif
 
 static rtos_mutex_t _mtx;
 static volatile uint32_t _irqs, _irqUs;                 /* the interrupt: count, time of the last */
@@ -72,9 +87,14 @@ static void work(uint8_t me, uint32_t spin)
 {
     volatile uint32_t n = spin;
     const uint32_t inside = __atomic_add_fetch(&_inside, 1u, __ATOMIC_RELAXED);
-    uint32_t ps;
-    __asm__ __volatile__ ("rsr %0, ps" : "=a"(ps));
-    if((ps & 0xFu) != 0)
+    uint32_t masked;                    /* a task's work must run with the kernel level unmasked */
+#if defined(__XTENSA__)
+    __asm__ __volatile__ ("rsr %0, ps" : "=a"(masked));
+    masked &= 0xFu;
+#else
+    __asm__ __volatile__ ("mrs %0, basepri" : "=r"(masked));
+#endif
+    if(masked != 0)
         atomicInc(&_maskedInWork[rtos_port_coreId()]);
     atomicMax(&_maxInside, inside);
     atomicOr(&_coreMask[me], 1ul << rtos_port_coreId());
@@ -129,9 +149,17 @@ static void high(void *arg)
 
 static void low(void *arg)
 {
-    (void)arg;
+    const uint8_t me = (uint8_t)(uintptr_t)arg;
     for(;;)
-        work(TASK_LOW, 3000);
+    {
+#if RTOS_CFG_RR_SLOTS
+        atomicMax(&_maxLowInside, __atomic_add_fetch(&_lowInside, 1u, __ATOMIC_RELAXED));
+        work(me, 3000);
+        (void)__atomic_sub_fetch(&_lowInside, 1u, __ATOMIC_RELAXED);
+#else
+        work(me, 3000);
+#endif
+    }
 }
 
 
@@ -160,6 +188,10 @@ static void mid(void *arg)
             const uint32_t irqsAtStop = _irqs;
             rtos_suspend(TASK_LOW);                     /* wherever they run */
             rtos_suspend(TASK_HIGH);
+#if RTOS_CFG_RR_SLOTS
+            rtos_suspend(TASK_LOW_B);
+            rtos_suspend(TASK_LOW_C);
+#endif
             rtos_delay(RTOS_MS(20));
             locks = 0;
             for(t = 1; t < RTOS_NUM_TASKS; ++t)
@@ -181,13 +213,36 @@ static void mid(void *arg)
             uart_puts(" %; ipi sent "); uart_putU32(rtos_port_ipiSent[0]); uart_putc('/'); uart_putU32(rtos_port_ipiSent[1]);
             uart_puts(" taken "); uart_putU32(rtos_port_ipiTaken[0]); uart_putc('/'); uart_putU32(rtos_port_ipiTaken[1]);
             uart_puts("\r\n");
+#if RTOS_CFG_RR_SLOTS
+            uart_puts("  low slot: locks "); uart_putU32(_mtxLocks[TASK_LOW]); uart_putc('/'); uart_putU32(_mtxLocks[TASK_LOW_B]);
+            uart_putc('/'); uart_putU32(_mtxLocks[TASK_LOW_C]); uart_puts(" cores "); uart_putU32(_coreMask[TASK_LOW]);
+            uart_putc('/'); uart_putU32(_coreMask[TASK_LOW_B]); uart_putc('/'); uart_putU32(_coreMask[TASK_LOW_C]);
+            uart_puts(" max at work at once "); uart_putU32(_maxLowInside); uart_puts("\r\n");
+#endif
 
             tc_expectNear("irqs", irqsAtStop, ms * APPL_IRQ_HZ / 1000ul);
             tc_expect("every wake-up before the stop delivered", _wakes + 1u >= irqsAtStop  &&  _wakes <= irqsAtStop);
             tc_expectRange("highPhase1", _coreMaskHighPhase1, 1, 1);          /* core 0 only */
             tc_expectRange("highPhase2", _coreMask[TASK_HIGH], 2, 2);         /* core 1 only */
             tc_expectRange("lowCores", _coreMask[TASK_LOW], 3, 3);            /* both */
+#if RTOS_CFG_RR_SLOTS
+            /* The slot's members run in parallel and take turns: each on both cores, two
+               at work at once (three counted when a turn ends mid work: the member rotated
+               out is still inside), and each with a fair share of the slot's work. */
+            tc_expectRange("lowBCores", _coreMask[TASK_LOW_B], 3, 3);
+            tc_expectRange("lowCCores", _coreMask[TASK_LOW_C], 3, 3);
+            tc_expectRange("maxLowInside", _maxLowInside, 2, 3);
+            {
+                const uint32_t lowLocks = _mtxLocks[TASK_LOW] + _mtxLocks[TASK_LOW_B] + _mtxLocks[TASK_LOW_C];
+                tc_expect("the low slot's work is shared", _mtxLocks[TASK_LOW] * 6u >= lowLocks
+                          &&  _mtxLocks[TASK_LOW_B] * 6u >= lowLocks  &&  _mtxLocks[TASK_LOW_C] * 6u >= lowLocks);
+            }
+#endif
+#if RTOS_CFG_RR_SLOTS
+            tc_expectRange("maxInside", _maxInside, 2, 5);   /* a member rotated out mid work still counts */
+#else
             tc_expectRange("maxInside", _maxInside, 2, 3);
+#endif
             tc_expectRange("mtxViolations", _mtxViolations, 0, 0);
             /* A task suspended between its increment of the counter and of its own count
                leaves a difference of at most one per suspended task. */
@@ -203,6 +258,11 @@ static void mid(void *arg)
             tc_expect("suspended tasks stopped on their cores",
                       rtos_getTaskInfo(TASK_LOW, &info)  &&  info.state == RTOS_TASK_SUSPENDED  &&  info.core == RTOS_NO_CORE
                       &&  rtos_getTaskInfo(TASK_HIGH, &info)  &&  info.state == RTOS_TASK_SUSPENDED  &&  info.core == RTOS_NO_CORE);
+#if RTOS_CFG_RR_SLOTS
+            tc_expect("suspended members stopped on their cores",
+                      rtos_getTaskInfo(TASK_LOW_B, &info)  &&  info.state == RTOS_TASK_SUSPENDED  &&  info.core == RTOS_NO_CORE
+                      &&  rtos_getTaskInfo(TASK_LOW_C, &info)  &&  info.state == RTOS_TASK_SUSPENDED  &&  info.core == RTOS_NO_CORE);
+#endif
             tc_expect("this task runs on a core", rtos_getTaskInfo(TASK_MID, &info)  &&  info.core == rtos_port_coreId());
             tc_finish("tc17");
         }
@@ -229,7 +289,12 @@ int main(void)
 
     rtos_init();
     rtos_mutexInit(&_mtx, TASK_HIGH);
-    rtos_createTask(TASK_LOW,  low,  NULL, _stackLow,  sizeof(_stackLow));
+    rtos_createTask(TASK_LOW,  low,  (void *)(uintptr_t)TASK_LOW, _stackLow,  sizeof(_stackLow));
+#if RTOS_CFG_RR_SLOTS
+    rtos_setTimeSlice(TASK_LOW, LOW_SLICE);
+    rtos_createTaskInSlot(TASK_LOW_B, TASK_LOW, LOW_SLICE, low, (void *)(uintptr_t)TASK_LOW_B, _stackLowB, sizeof(_stackLowB));
+    rtos_createTaskInSlot(TASK_LOW_C, TASK_LOW, LOW_SLICE, low, (void *)(uintptr_t)TASK_LOW_C, _stackLowC, sizeof(_stackLowC));
+#endif
     rtos_createTask(TASK_MID,  mid,  NULL, _stackMid,  sizeof(_stackMid));
     rtos_createTask(TASK_HIGH, high, NULL, _stackHigh, sizeof(_stackHigh));
     rtos_setAffinity(TASK_HIGH, 1u);                    /* phase 1: core 0, with its interrupt */

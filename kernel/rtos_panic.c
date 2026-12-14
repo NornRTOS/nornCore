@@ -64,7 +64,7 @@ void rtos_panic(uint8_t reason, uint32_t arg1, uint32_t arg2)
 
     (void)rtos_port_enterCritical();
     pInfo->reason = reason;
-    pInfo->task = rtos_pCurrent->prio;
+    pInfo->task = rtos_kernel_taskId(rtos_pCurrent);
     pInfo->arg1 = arg1;
     pInfo->arg2 = arg2;
     pInfo->tick = rtos_tickCount;

@@ -66,7 +66,7 @@ static void victim(void *arg)
 {
     volatile uint32_t *p;
     (void)arg;
-    uart_puts("tc18 ESP32 stack guard: 32 byte window at the bottom of the running task's stack\r\n");
+    uart_puts("tc18 stack guard: 32 byte window at the bottom of the running task's stack\r\n");
     rtos_delay(RTOS_MS(5));                     /* let the watcher write into our bottom */
     tc_expect("watcher wrote while we slept", _watcherWrote == 1);
 

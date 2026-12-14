@@ -26,6 +26,15 @@
 # error UART_CFG_RX_STREAM needs RTOS_CFG_STREAMS 1 in rtos_config.h
 #endif
 
+/** 1: the console is a USB CDC-ACM serial port on the chip's own USB controller instead
+    of UART0 (hal/arm/usb_cdc.c, RP2350: the Pico 2 W has no USB-UART bridge). The same
+    API; the baud rate is what the host set and means nothing to the link, except that
+    1200 restarts the board into its USB bootloader (the picotool convention). Bytes
+    written before a host opens the port wait in a buffer, so the banner is not lost. */
+#ifndef UART_CFG_USB_CDC
+# define UART_CFG_USB_CDC   0
+#endif
+
 /** The baud rate uart_init(0) means: what the boards' monitors and the ROM use. */
 #define UART_BAUD_DEFAULT   115200ul
 

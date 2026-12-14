@@ -87,6 +87,21 @@
 #ifndef RTOS_CFG_DYNAMIC_TASKS
 # define RTOS_CFG_DYNAMIC_TASKS 0           /* rtos_exit, rtos_reapTask, rtos_startTask: tasks that end and slots reused at run time; 1 byte per task and an increment per mutex lock and unlock, nothing else on the hot path */
 #endif
+#ifndef RTOS_CFG_RR_SLOTS
+# define RTOS_CFG_RR_SLOTS 0                /* 1: a priority is a slot that several tasks may share, served round robin by time slice, and the task count may exceed 31 (RTOS_CFG_NUM_EXTRA_TASKS); the task id is then separate from the priority. README "Slots"; the design: nornInternal/nornCore/nornCore-rr-slots.md. Off: nothing changes, not a byte */
+#endif
+#ifndef RTOS_CFG_NUM_EXTRA_TASKS
+# define RTOS_CFG_NUM_EXTRA_TASKS 0         /* RTOS_CFG_RR_SLOTS: tasks beyond the primary one of each slot, ids RTOS_CFG_NUM_TASKS + 1 and up; one TCB each */
+#endif
+#ifndef RTOS_CFG_RR_MAX_GROUP
+# define RTOS_CFG_RR_MAX_GROUP 8            /* RTOS_CFG_RR_SLOTS: most tasks in one slot; bounds the search for a waiter within a slot, which runs with interrupts disabled */
+#endif
+#if RTOS_CFG_NUM_EXTRA_TASKS != 0  &&  !RTOS_CFG_RR_SLOTS
+# error RTOS_CFG_NUM_EXTRA_TASKS needs RTOS_CFG_RR_SLOTS
+#endif
+#if RTOS_CFG_NUM_TASKS + 1 + RTOS_CFG_NUM_EXTRA_TASKS > 254
+# error At most 253 tasks in all: ids are one byte and 0xFF is RTOS_NO_TASK
+#endif
 
 /* The tick rate as a two bit code for the signature: 100, 200, 500 or 1000 Hz. Another
    rate needs a code here first. */

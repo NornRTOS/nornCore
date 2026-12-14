@@ -1,6 +1,7 @@
 /**
  * @file port_esp32.c
- * ESP32 port functions in C: early hardware setup, interrupt attach and dispatch, the
+ * ESP32 and ESP32-S3 port functions in C (the chip's addresses come from soc_esp32.h or
+ * soc_esp32s3.h through port_regs.h): early hardware setup, interrupt attach and dispatch, the
  * tick on CCOMPARE0, task stack preparation, time base and the fatal handler. The
  * assembler parts are in port_start.S, port_vectors.S and port_context.S.
  */
@@ -9,6 +10,9 @@
 #include "rtos_kernel.h"
 #include "rtos_assert.h"
 #include "uart.h"
+#if defined(PORT_AMP_CORE) && PORT_AMP_CORE == 1
+# include "amp.h"
+#endif
 
 
 /*
@@ -16,10 +20,14 @@
  */
 
 #define RTC_CNTL_OPTIONS0       PORT_REG(DR_REG_RTCCNTL_BASE + 0x00)
-#define RTC_CNTL_RESET_STATE    PORT_REG(DR_REG_RTCCNTL_BASE + 0x34)
+#define RTC_CNTL_RESET_STATE    PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_RESET_STATE_OFF)
 #define RTC_CNTL_SW_SYS_RST     (1ul << 31)
-#define RTC_CNTL_WDTCONFIG0     PORT_REG(DR_REG_RTCCNTL_BASE + 0x8C)
-#define RTC_CNTL_WDTWPROTECT    PORT_REG(DR_REG_RTCCNTL_BASE + 0xA4)
+#define RTC_CNTL_WDTCONFIG0     PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_WDTCONFIG0_OFF)
+#define RTC_CNTL_WDTWPROTECT    PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_WDTWPROTECT_OFF)
+#if defined(PORT_SOC_ESP32S3)
+# define RTC_CNTL_SWD_CONF      PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_SWD_CONF_OFF)
+# define RTC_CNTL_SWD_WPROTECT  PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_SWD_WPROTECT_OFF)
+#endif
 #define TIMG0_WDTCONFIG0        PORT_REG(DR_REG_TIMG0_BASE + 0x48)
 #define TIMG0_WDTCONFIG1        PORT_REG(DR_REG_TIMG0_BASE + 0x4C)
 #define TIMG0_WDTCONFIG2        PORT_REG(DR_REG_TIMG0_BASE + 0x50)
@@ -35,19 +43,19 @@
 #define TIMG1_WDTCONFIG0        PORT_REG(DR_REG_TIMG1_BASE + 0x48)
 #define TIMG1_WDTWPROTECT       PORT_REG(DR_REG_TIMG1_BASE + 0x64)
 
-/** Interrupt matrix: one register per peripheral source, one table per CPU. */
-#define DPORT_PRO_INTR_MAP(src) PORT_REG(DR_REG_DPORT_BASE + 0x104 + 4ul * (src))
+/** Interrupt matrix: one register per peripheral source, one table per CPU (soc_*.h). */
+#define INTR_MAP_CORE0(src)     PORT_REG(SOC_INTR_MAP_CORE0(src))
+#define INTR_MAP_CORE1(src)     PORT_REG(SOC_INTR_MAP_CORE1(src))
 #ifdef PORT_OTA_SLOTS
 # include "ota_layout.h"
-# define RTC_CNTL_STORE2        PORT_REG(DR_REG_RTCCNTL_BASE + 0x54)
-# define RTC_CNTL_STORE3        PORT_REG(DR_REG_RTCCNTL_BASE + 0x58)
+# define RTC_CNTL_STORE2        PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_STORE2_OFF)
+# define RTC_CNTL_STORE3        PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_STORE3_OFF)
 #endif
-#define DPORT_APP_INTR_MAP(src) PORT_REG(DR_REG_DPORT_BASE + 0x218 + 4ul * (src))
 #define DPORT_APPCPU_CTRL_A     PORT_REG(DR_REG_DPORT_BASE + 0x2C)     /* bit 0: resetting */
 #define DPORT_APPCPU_CTRL_B     PORT_REG(DR_REG_DPORT_BASE + 0x30)     /* bit 0: clock gate */
 #define DPORT_APPCPU_CTRL_C     PORT_REG(DR_REG_DPORT_BASE + 0x34)     /* bit 0: run stall */
 #define DPORT_APPCPU_CTRL_D     PORT_REG(DR_REG_DPORT_BASE + 0x38)     /* boot address */
-#define DPORT_CPU_INTR_FROM_CPU(n) PORT_REG(DR_REG_DPORT_BASE + 0xDC + 4ul * (n))
+#define CPU_INTR_FROM_CPU(n)    PORT_REG(SOC_INTR_FROM_CPU(n))
 /** Cache bus masks: a set bit keeps the cache from serving that window. The DPORT names
     are the TRM's: IRAM0 is the instruction window at 0x400D0000, DROM0 the data window at
     0x3F400000; IROM0 and DRAM1 are unmasked too, as Espressif's bootloader does. */
@@ -62,7 +70,7 @@
 #define FLASH_IROM_WINDOW       0x400D0000ul    /* instruction bus window */
 #define FLASH_PAGE_SIZE         0x10000ul
 #define RTC_CNTL_OPTIONS0_      PORT_REG(DR_REG_RTCCNTL_BASE + 0x00)
-#define RTC_CNTL_SW_CPU_STALL   PORT_REG(DR_REG_RTCCNTL_BASE + 0xAC)
+#define RTC_CNTL_SW_CPU_STALL   PORT_REG(DR_REG_RTCCNTL_BASE + SOC_RTC_SW_CPU_STALL_OFF)
 
 #define CYCLES_PER_TICK         (F_CPU / RTOS_CFG_TICK_HZ)
 #define CYCLES_PER_US           (F_CPU / 1000000ul)
@@ -130,8 +138,11 @@ DEFINE_WSR(ccompare0)
  * Function implementation
  */
 
-/* Linker symbols of esp32.ld: their addresses are the values. */
-extern uint8_t _flash_pages, _flash_lma_start, FLASH_BASE;
+/* Linker symbols of esp32.ld: their addresses are the values. _flash_pages is weak so
+   that the compiler does not take its address for non-null and drop the "nothing in
+   flash" test (it did, 2026-11-23: every boot ran the MMU setup for zero pages). */
+extern uint8_t _flash_pages __attribute__((weak));
+extern uint8_t _flash_lma_start, FLASH_BASE;
 
 /* ROM functions (esp32_rom.ld). The MMU has one 64 KB page table per CPU; the cache of
    the PRO CPU must be off while the table is written. */
@@ -149,6 +160,12 @@ void rtos_port_flashInit(void)
 
     if(pages == 0)
         return;
+#if defined(PORT_SOC_ESP32S3)
+    /* The S3's cache (two caches, Cache_Ibus_MMU_Set / Cache_Dbus_MMU_Set, windows
+       0x42000000 and 0x3C000000) comes with nornInternal/nornCore/port_plan.md step 2;
+       arch.mk refuses FLASH_OBJS before that, so this is a build that bypassed it. */
+    rtos_port_fatal(0x3000ul, base, pages);
+#else
 #ifdef PORT_OTA_SLOTS
     /* An OTA build (ota_layout.h): the selector booted one of two slots and left the
        physical base of that slot's flash image in RTC store 3, behind its magic in store 2.
@@ -189,6 +206,7 @@ void rtos_port_flashInit(void)
     DPORT_APP_CACHE_CTRL1 &= ~DPORT_CACHE_MMU_IA_CLR;
 #endif
     Cache_Read_Enable_rom(0);
+#endif
 }
 
 
@@ -214,6 +232,13 @@ void rtos_port_earlyInit(void)
     RTC_CNTL_WDTWPROTECT = WDT_WKEY;
     RTC_CNTL_WDTCONFIG0  = 0;
     RTC_CNTL_WDTWPROTECT = 0;
+#if defined(PORT_SOC_ESP32S3)
+    /* The S3's super watchdog (an analog one that catches a stuck digital core) is fed by
+       hardware from here on, as Espressif's bootloader does. */
+    RTC_CNTL_SWD_WPROTECT = SWD_WKEY;
+    RTC_CNTL_SWD_CONF |= SOC_RTC_SWD_AUTO_FEED_EN;
+    RTC_CNTL_SWD_WPROTECT = 0;
+#endif
 
     rtos_port_clockInit();
     rtos_port_flashInit();
@@ -237,6 +262,26 @@ uint8_t rtos_port_getResetCause(void)
     /* RTC_CNTL_RESET_STATE_REG bits 5..0: reset cause of the PRO CPU (ESP32 TRM). */
     switch(RTC_CNTL_RESET_STATE & 0x3Fu)
     {
+#if defined(PORT_SOC_ESP32S3)
+    /* The S3's codes (ESP-IDF rom/rtc.h for the esp32s3): 11, 12, 17 and 15 mean other
+       things than on the ESP32, and 18 to 23 are new. */
+    case 1:  return RTOS_RESET_POWER_ON;
+    case 5:  return RTOS_RESET_DEEP_SLEEP;
+    case 3:  return RTOS_RESET_SOFTWARE;      /* RTC_SW_SYS_RESET */
+    case 12: return RTOS_RESET_SOFTWARE;      /* RTC_SW_CPU_RESET */
+    case 7:  return RTOS_RESET_WATCHDOG;      /* TG0WDT_SYS_RESET */
+    case 8:  return RTOS_RESET_WATCHDOG;      /* TG1WDT_SYS_RESET */
+    case 9:  return RTOS_RESET_WATCHDOG;      /* RTCWDT_SYS_RESET */
+    case 11: return RTOS_RESET_WATCHDOG;      /* TG0WDT_CPU_RESET */
+    case 13: return RTOS_RESET_WATCHDOG;      /* RTCWDT_CPU_RESET */
+    case 16: return RTOS_RESET_WATCHDOG;      /* RTCWDT_RTC_RESET */
+    case 17: return RTOS_RESET_WATCHDOG;      /* TG1WDT_CPU_RESET */
+    case 18: return RTOS_RESET_WATCHDOG;      /* SUPER_WDT_RESET */
+    case 15: return RTOS_RESET_BROWN_OUT;     /* RTCWDT_BROWN_OUT_RESET */
+    case 21: return RTOS_RESET_EXTERNAL;      /* USB_UART_CHIP_RESET */
+    case 22: return RTOS_RESET_EXTERNAL;      /* USB_JTAG_CHIP_RESET */
+    default: return RTOS_RESET_UNKNOWN;       /* 19 glitch, 20 efuse, 23 power glitch */
+#else
     case 1:  return RTOS_RESET_POWER_ON;
     case 5:  return RTOS_RESET_DEEP_SLEEP;    /* DEEPSLEEP_RESET: the RTC timer or a pin woke the chip */
     case 3:  return RTOS_RESET_SOFTWARE;      /* SW_SYS_RESET */
@@ -250,6 +295,7 @@ uint8_t rtos_port_getResetCause(void)
     case 15: return RTOS_RESET_EXTERNAL;      /* EXT_CPU_RESET */
     case 16: return RTOS_RESET_BROWN_OUT;     /* RTCWDT_BROWN_OUT_RESET */
     default: return RTOS_RESET_UNKNOWN;
+#endif
     }
 }
 
@@ -366,7 +412,7 @@ static void fatalTrace(uint32_t epc)
     putHex32(epc);
     for(i = 0; i < PORT_FATAL_TRACE_DEPTH; ++i)
     {
-        if((sp & 3u) != 0  ||  sp < 0x3FFAE000ul  ||  sp >= 0x40000000ul  ||  (a0 >> 30) == 0)
+        if((sp & 3u) != 0  ||  sp < SOC_DRAM_LOW  ||  sp >= SOC_DRAM_HIGH  ||  (a0 >> 30) == 0)
             break;
         uart_puts(" 0x");
         putHex32((a0 & 0x3FFFFFFFul) | 0x40000000ul);
@@ -412,9 +458,44 @@ void rtos_port_debugHit(uint32_t cause, uint32_t epc)
 }
 #endif
 
+#if defined(PORT_AMP_CORE) && PORT_AMP_CORE == 1
+/** The APP CPU's own image in an AMP build (hal/amp.h): the record of a fatal exception at
+    the top of the shared window, for the PRO CPU's amp_coreFault, before the report on the
+    console (which this core shares, so the record is what a program can read). cause is
+    EXCCAUSE (or the port's fatal code), pc EPC1, lr a0, sp a1, psr PS, bfar and mmfar
+    EXCVADDR, r a2..a5: from the exception frame when the kernel's exception path saw
+    the fault, otherwise from what the fatal entry of the user vector kept
+    (rtos_port_fatalRegs, PORT_FATAL_TRACE_DEPTH in this image); cfsr and hfsr are the
+    Cortex-M's and stay 0. */
+static void ampRecord(uint32_t cause, uint32_t pc, uint32_t vaddr, const uint32_t *pRegs)
+{
+    amp_fault_t * const pF = amp_faultSlot();
+    uint8_t i;
+    if(pF->magic == AMP_FAULT_MAGIC)
+        return;                                 /* the first fault is the one that counts */
+    pF->core = 1;
+    pF->cause = cause;
+    pF->pc = pc;
+    pF->psr = pRegs != NULL ? pRegs[PORT_FP_PS / 4] : 0;
+    pF->lr = pRegs != NULL ? pRegs[PORT_FP_A0 / 4] : rtos_port_fatalRegs[0];
+    pF->sp = pRegs != NULL ? pRegs[PORT_FP_A1 / 4] : rtos_port_fatalRegs[1];
+    pF->cfsr = pF->hfsr = 0;
+    pF->mmfar = pF->bfar = vaddr;
+    for(i = 0; i < 4; ++i)
+        pF->r[i] = pRegs != NULL ? pRegs[PORT_FP_AR(2 + i) / 4] : rtos_port_fatalRegs[2 + i];
+    rtos_port_barrier();
+    pF->magic = AMP_FAULT_MAGIC;
+    rtos_port_barrier();
+}
+#endif
+
 void rtos_port_fatal(uint32_t cause, uint32_t epc, uint32_t vaddr)
 {
     uint8_t i;
+
+#if defined(PORT_AMP_CORE) && PORT_AMP_CORE == 1
+    ampRecord(cause, epc, vaddr, NULL);         /* unless the exception path wrote it with the frame */
+#endif
 
     /* A fault before main leaves the UART at the ROM's divider, wrong since the clock
        switch: program ours so that the report is readable. */
@@ -448,9 +529,9 @@ void rtos_port_attachInterrupt(uint8_t cpuInt, uint8_t source, rtos_port_isr_t h
     if(source != RTOS_PORT_SRC_NONE)
     {
         if(rtos_port_coreId() == 0)
-            DPORT_PRO_INTR_MAP(source) = cpuInt;
+            INTR_MAP_CORE0(source) = cpuInt;
         else
-            DPORT_APP_INTR_MAP(source) = cpuInt;
+            INTR_MAP_CORE1(source) = cpuInt;
     }
     wsr_intenable(rsr_intenable() | (1ul << cpuInt));
     rtos_port_exitCritical(cs);
@@ -578,10 +659,18 @@ void rtos_port_exception(uint32_t cause, uint32_t *pFrame)
         rtos_port_lockAcquire();            /* masked by the hardware: the lock follows */
 #endif
 #if RTOS_CFG_TICKLESS
+# if RTOS_CFG_SMP
+        if(rtos_port_coreId() != 0)
+            rtos_kernel_coreWaking();       /* core 0 may be in a tickless sleep: it counts first */
+        else
+# endif
         if(_sleeping)                       /* the end of a tickless sleep: ticks first */
         {
             _sleeping = false;
             catchUpTicks();
+# if RTOS_CFG_SMP
+            rtos_kernel_tickSleeping = 0;
+# endif
         }
 #endif
         dispatchLevel1();
@@ -599,7 +688,16 @@ void rtos_port_exception(uint32_t cause, uint32_t *pFrame)
     else if(cause == EXCCAUSE_CP0_DISABLED)
         fpuTrap(pFrame);
     else
+    {
+#if defined(PORT_AMP_CORE) && PORT_AMP_CORE == 1
+        uint32_t vaddr;
+        __asm__ __volatile__ ("rsr %0, excvaddr" : "=a"(vaddr));
+        ampRecord(cause, pFrame[PORT_FP_PC / 4], vaddr, pFrame);
+        rtos_port_fatal(cause, pFrame[PORT_FP_PC / 4], vaddr);
+#else
         rtos_port_fatal(cause, pFrame[PORT_FP_PC / 4], 0);
+#endif
+    }
 }
 
 
@@ -607,21 +705,31 @@ void rtos_port_exception(uint32_t cause, uint32_t *pFrame)
 
 /* The memory the APP CPU's image may be loaded into: its halves of IRAM and DRAM
    (port/xtensa/mem_core1.ld). Anything else in a segment header is a corrupt image. */
-#define CORE1_IRAM_START    0x40090000ul
-#define CORE1_IRAM_END      0x400A0000ul
-#define CORE1_DRAM_START    0x3FFC8000ul
-#define CORE1_DRAM_END      0x3FFDC000ul
+#define CORE1_IRAM_START    SOC_CORE1_IRAM_START
+#define CORE1_IRAM_END      SOC_CORE1_IRAM_END
+#define CORE1_DRAM_START    SOC_CORE1_DRAM_START
+#define CORE1_DRAM_END      SOC_CORE1_DRAM_END
 
 /** Release the APP CPU into \a entry: no stall, clock on, reset pulse, boot address. */
 static void releaseAppCpu(uint32_t entry)
 {
     RTC_CNTL_SW_CPU_STALL &= ~(0x3Ful << 20);
     RTC_CNTL_OPTIONS0_ &= ~3ul;
+#if defined(PORT_SOC_ESP32S3)
+    /* SYSTEM_CORE_1_CONTROL_0/1 (ESP-IDF start_other_core for the esp32s3); untested
+       until nornInternal/nornCore/port_plan.md step 3. */
+    PORT_REG(SOC_CORE1_CONTROL_0) |= SOC_CORE1_CLKGATE_EN;
+    PORT_REG(SOC_CORE1_CONTROL_0) &= ~SOC_CORE1_RUNSTALL;
+    PORT_REG(SOC_CORE1_CONTROL_0) |= SOC_CORE1_RESETING;
+    PORT_REG(SOC_CORE1_CONTROL_0) &= ~SOC_CORE1_RESETING;
+    PORT_REG(SOC_CORE1_CONTROL_1) = entry;
+#else
     DPORT_APPCPU_CTRL_B |= 1ul;
     DPORT_APPCPU_CTRL_C &= ~1ul;
     DPORT_APPCPU_CTRL_A |= 1ul;
     DPORT_APPCPU_CTRL_A &= ~1ul;
     DPORT_APPCPU_CTRL_D = entry;
+#endif
 }
 
 static bool core1Window(uint32_t addr, uint32_t len)
@@ -640,9 +748,12 @@ void rtos_port_startAppCpu(const uint8_t *image, uint32_t size)
        image is trusted for nothing: every segment must lie inside the image, be a whole
        number of words, and land inside the APP CPU's memory, or the start is refused
        (rtos_port_fatal, cause 0x2000 + the segment number, with the offending address
-       and length), before anything is written. */
+       and length), before anything is written; the entry must lie inside a segment that
+       is loaded, not merely inside the APP CPU's IRAM (the rest of it holds whatever it
+       held). */
     uint32_t entry, off = 24;
     uint8_t segments, i;
+    bool entryLoaded = false;
 
     if(image == NULL  ||  size < 24u  ||  image[0] != 0xE9)
         rtos_port_fatal(0x2000ul, 0, size);
@@ -661,8 +772,12 @@ void rtos_port_startAppCpu(const uint8_t *image, uint32_t size)
         len = *(const uint32_t *)(image + off + 4);
         if((len & 3u) != 0  ||  (addr & 3u) != 0  ||  len > size - off - 8u  ||  !core1Window(addr, len))
             rtos_port_fatal(0x2001ul + i, addr, len);
+        if(entry - addr < len)
+            entryLoaded = true;
         off += 8u + len;
     }
+    if(!entryLoaded)
+        rtos_port_fatal(0x2000ul, entry, 1);
 
     /* Pass 2: copy. */
     off = 24;
@@ -687,13 +802,18 @@ void rtos_port_startAppCpu(const uint8_t *image, uint32_t size)
 void rtos_port_signalOtherCore(void)
 {
     __asm__ __volatile__ ("memw" : : : "memory");
-    DPORT_CPU_INTR_FROM_CPU(rtos_port_coreId() == 0 ? 1u : 0u) = 1;
+    CPU_INTR_FROM_CPU(rtos_port_coreId() == 0 ? 1u : 0u) = 1;
 }
 
 
 void rtos_port_ackCrossCore(void)
 {
-    DPORT_CPU_INTR_FROM_CPU(rtos_port_coreId()) = 0;
+    CPU_INTR_FROM_CPU(rtos_port_coreId()) = 0;
+}
+#define CPU_INT_CROSS   13u
+void rtos_port_attachCrossCore(rtos_port_isr_t handler)
+{
+    rtos_port_attachInterrupt(CPU_INT_CROSS, rtos_port_coreId() == 0 ? RTOS_PORT_SRC_FROM_CPU0 : RTOS_PORT_SRC_FROM_CPU1, handler);
 }
 
 
@@ -734,8 +854,8 @@ rtos_port_runtime_t rtos_port_getRunTimeCounter(void)
     return ((rtos_port_runtime_t)hi << 32) | lo;
 }
 
-#define DPORT_PERIP_CLK_EN      PORT_REG(DR_REG_DPORT_BASE + 0xC0)
-#define DPORT_PERIP_RST_EN      PORT_REG(DR_REG_DPORT_BASE + 0xC4)
+#define DPORT_PERIP_CLK_EN      PORT_REG(SOC_PERIP_CLK_EN0)
+#define DPORT_PERIP_RST_EN      PORT_REG(SOC_PERIP_RST_EN0)
 #define DPORT_TIMERGROUP1_EN    (1ul << 15)
 
 static void sharedClockStart(void)
@@ -788,7 +908,7 @@ void rtos_port_resumeOtherCore(void)
 static void ipiIsr(void)
 {
     const uint8_t me = rtos_port_coreId();
-    DPORT_CPU_INTR_FROM_CPU(me) = 0;
+    CPU_INTR_FROM_CPU(me) = 0;
     ++ rtos_port_ipiTaken[me];
     rtos_port_ipiHandler();
 }
@@ -797,7 +917,7 @@ void rtos_port_ipi(uint8_t core)
 {
     ++ rtos_port_ipiSent[core];
     __asm__ __volatile__ ("memw" : : : "memory");
-    DPORT_CPU_INTR_FROM_CPU(core) = 1;
+    CPU_INTR_FROM_CPU(core) = 1;
 }
 
 /* Core 1 runs the same image: its idle stack is this array, its entry is the kernel's
@@ -811,7 +931,7 @@ uint32_t *rtos_port_core1StackTop = &_core1Stack[RTOS_PORT_CORE1_STACK / 4u];
 static void (*_core1Entry)(void);
 extern void _start_core1(void);
 
-#define INTR_SOURCES        69u             /* peripheral interrupt sources of the matrix */
+#define INTR_SOURCES        SOC_INTR_SOURCES    /* peripheral interrupt sources of the matrix */
 #define CPU_INT_PARKED      16u             /* a CPU interrupt this core never enables */
 
 void rtos_port_core1Main(void)
@@ -823,7 +943,7 @@ void rtos_port_core1Main(void)
        timer. On this core nothing but the IPI is wanted: park every source on an interrupt
        this core never enables. */
     for(src = 0; src < INTR_SOURCES; ++src)
-        DPORT_APP_INTR_MAP(src) = CPU_INT_PARKED;
+        INTR_MAP_CORE1(src) = CPU_INT_PARKED;
     rtos_port_attachInterrupt(CPU_INT_IPI, RTOS_PORT_SRC_FROM_CPU1, ipiIsr);   /* on this core's matrix */
     _core1Entry();
     rtos_port_halt();
@@ -838,8 +958,12 @@ void rtos_port_startCore(uint8_t core, void (*entry)(void))
         /* Its MMU entries, window masks and the cleared invalid access flag were set in
            rtos_port_flashInit, with the caches off; its cache goes on right before it
            runs, as Espressif's start-up does. */
+#if defined(PORT_SOC_ESP32S3)
+        rtos_port_fatal(0x3001ul, 0, 0);    /* port_plan.md step 2 and 3 */
+#else
         Cache_Flush_rom(1);
         Cache_Read_Enable_rom(1);
+#endif
     }
     rtos_port_attachInterrupt(CPU_INT_IPI, RTOS_PORT_SRC_FROM_CPU0, ipiIsr);   /* core 0's IPI */
     __asm__ __volatile__ ("memw" : : : "memory");
@@ -925,7 +1049,16 @@ static void catchUpTicks(void)
 void rtos_port_idleSleepTicks(rtos_tick_t ticks)
 {
     const rtos_port_cs_t cs = rtos_port_enterCritical();
-    uint32_t n = ticks == RTOS_FOREVER ? 1000ul : (uint32_t)ticks;
+    uint32_t n;
+#if RTOS_CFG_SMP
+    /* Under the lock now: the deadline again (another core may have added one since the
+       idle loop read it), and past the next tick only while the other cores are idle
+       (rtos_kernel.h: only this core counts ticks). */
+    ticks = rtos_kernel_ticksToNextWake();
+    if(!rtos_kernel_tickSleepAllowed())
+        ticks = 1;
+#endif
+    n = ticks == RTOS_FOREVER ? 1000ul : (uint32_t)ticks;
 
     /* Never sleep past half the watchdog timeout, and never further than 2^30 cycles:
        the catch-up below compares CCOUNT differences as signed 32 bit values, which only
@@ -940,6 +1073,13 @@ void rtos_port_idleSleepTicks(rtos_tick_t ticks)
     if(n > 1)
         wsr_ccompare0(_nextTick + (n - 1u) * CYCLES_PER_TICK);
     _sleeping = true;
+#if RTOS_CFG_SMP
+    /* The lock is let go for the sleep (held, the other core would spin on it until this
+       one woke); the level stays raised until waiti lowers it. Another core that leaves
+       idle meanwhile interrupts this one and waits for the count at the entry. */
+    rtos_kernel_tickSleeping = n > 1;
+    rtos_port_lockRelease();
+#endif
 
     /* waiti lowers the interrupt level and waits in one instruction: an interrupt that
        is already pending is taken at once and we return here after it. The interrupt's
@@ -950,9 +1090,12 @@ void rtos_port_idleSleepTicks(rtos_tick_t ticks)
 
     /* Back with interrupts masked again. The safety net: nothing left to count unless an
        interrupt was taken at a level the entry does not see. */
-    (void)rtos_port_enterCritical();
+    (void)rtos_port_enterCritical();    /* and the lock again in an SMP build */
     _sleeping = false;
     catchUpTicks();
+#if RTOS_CFG_SMP
+    rtos_kernel_tickSleeping = 0;
+#endif
     rtos_kernel_isrTailInline();        /* a caught up tick may have readied a task */
     rtos_port_exitCritical(cs);
 }

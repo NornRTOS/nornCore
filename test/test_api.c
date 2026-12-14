@@ -29,6 +29,12 @@ static volatile unsigned _t1Mode;           /* 0: lock, 1: lock with a timeout t
 static volatile unsigned _t1Result, _t1TryBusy, _t1SemGot;
 
 #define CHECK(cond)  check((cond), #cond, __LINE__)
+/* After a one tick delay the partner task has had its turn on one core; in the SMP
+   variant (test_apismp, a thread per core) the other core's thread may not have been
+   scheduled by the host yet, so a check of what T1 did meanwhile waits for it, up to a
+   while: the tick is the unit, the host's scheduler the jitter (one in a hundred runs
+   failed without this, 2026-12-09). On one core the condition holds at the first look. */
+#define SETTLE(cond) do { int _i; for(_i = 0; _i < 50  &&  !(cond); ++_i) rtos_delay(1); } while(0)
 static void check(bool ok, const char *what, int line)
 {
     ++ _checks;
@@ -184,10 +190,12 @@ static void task2(void *arg)
     CHECK(rtos_semTake(&_sem, RTOS_NO_WAIT)  &&  !rtos_semTake(&_sem, RTOS_NO_WAIT));
     rtos_postEvents(T1, 0x20);
     rtos_delay(1);                              /* T1 waits for a token */
+    SETTLE(_sem.waiters != 0);
     CHECK(_sem.waiters != 0);
     rtos_semReset(&_sem, 2);                    /* one to T1, one left */
     CHECK(_sem.count == 1  &&  _sem.waiters == 0);
     rtos_delay(1);                              /* T1, lower than us, runs with its token */
+    SETTLE(_t1SemGot == 1);
     CHECK(_t1SemGot == 1);
     rtos_semReset(&_sem, 0);
     CHECK(_sem.count == 0);
@@ -215,6 +223,7 @@ static void task2(void *arg)
     CHECK(_mutex.waiters != 0);
     rtos_mutexUnlock(&_mutex);                  /* T1 is the owner now, at prio T2 */
     rtos_delay(1);
+    SETTLE(_t1MutexEffPrio == T2);
     CHECK(_t1MutexEffPrio == T2);
     CHECK(_mutex.owner == RTOS_NO_TASK);
     /* TryLock on a free mutex: taken, same bookkeeping as a lock. */
@@ -227,6 +236,7 @@ static void task2(void *arg)
     _t1Mode = 1;
     rtos_postEvents(T1, 0x4);
     rtos_delay(1);                              /* T1 waits with a 3 tick timeout */
+    SETTLE(_mutex.waiters != 0);
     CHECK(_mutex.waiters != 0);
     rtos_delay(5);                              /* well past it */
     CHECK(_t1Result == 1);
@@ -241,6 +251,7 @@ static void task2(void *arg)
     CHECK(_mutex.waiters != 0);
     rtos_mutexUnlock(&_mutex);                  /* handed to T1 */
     rtos_delay(1);
+    SETTLE(_t1Result == 2  &&  _t1TryBusy == 1  &&  _t1MutexEffPrio == T2);
     CHECK(_t1Result == 2  &&  _t1TryBusy == 1  &&  _t1MutexEffPrio == T2);
     CHECK(_mutex.owner == RTOS_NO_TASK);
     _t1Mode = 0;
@@ -283,6 +294,7 @@ static void task2(void *arg)
         CHECK(rtos_queueSend(&_q, &v, RTOS_NO_WAIT));
     rtos_postEvents(T1, 0x10);
     rtos_delay(1);
+    SETTLE(_q.writers != 0);
     CHECK(_q.writers != 0);
     rtos_queueReset(&_q);
     CHECK(_q.writers == 0  &&  rtos_queueCount(&_q) == 1);
@@ -347,14 +359,17 @@ static void task2(void *arg)
 
     /* --- events: broadcast reaches the partner and ourselves, ISR post --- */
     rtos_delay(1);                              /* T1 is blocked in waitEvents now */
+    SETTLE(_t1Phase == 1  &&  _t1Woken == 0);
     CHECK(_t1Phase == 1  &&  _t1Woken == 0);
     rtos_broadcastEvents(0x8);
     CHECK(rtos_waitEvents(0x8, RTOS_WAIT_ANY, RTOS_NO_WAIT) == 0x8);
     CHECK(rtos_waitEvents(0x8, RTOS_WAIT_ANY, RTOS_NO_WAIT) == 0);
     rtos_delay(1);                              /* T1 runs */
+    SETTLE(_t1Woken == 1);
     CHECK(_t1Woken == 1);
     rtos_host_simulateIsr(isrPostEvents);
     rtos_delay(1);
+    SETTLE(_t1Woken == 2);
     CHECK(_t1Woken == 2);
     CHECK(rtos_waitEvents(0x1, RTOS_WAIT_ALL, 2) == 0);           /* timeout */
 
@@ -455,9 +470,11 @@ static void task2(void *arg)
     rtos_suspend(T1);
     rtos_postEvents(T1, 0x2);                   /* pending until resume */
     rtos_delay(1);
+    SETTLE(_t1Woken == 2);
     CHECK(_t1Woken == 2);
     rtos_host_simulateIsr(isrResume);
     rtos_delay(1);
+    SETTLE(_t1Woken == 3);
     CHECK(_t1Woken == 3);
 
     /* --- watchdog: monitor on and off --- */

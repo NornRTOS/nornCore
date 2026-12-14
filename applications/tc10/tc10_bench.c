@@ -46,6 +46,10 @@
 #include "rtos_kernel.h"
 #include "uart.h"
 #include "board.h"
+
+#ifndef TC10_START
+# define TC10_START 0
+#endif
 #include "testresult.h"
 
 #if !BOARD_HAS_CYCLE_COUNTER
@@ -170,7 +174,8 @@ static stat_t _entry;                       /* probe counts */
 static stat_t _wakeSemStat, _wakeNotifyStat;    /* cycles */
 static stat_t _wakeCeilStat;                /* isr->task while the ceiling is held */
 static stat_t _switchStat[4];               /* cycles per switch */
-static uint32_t _api[16];                   /* cycles per call pair */
+#define API_ROWS        20u
+static uint32_t _api[API_ROWS];             /* cycles per call pair */
 #if RTOS_CFG_STREAMS
 static rtos_stream_t _stream;
 static uint8_t _streamBuf[32];
@@ -364,6 +369,55 @@ static void benchSwitch(void)
         _api[slot] = best_ > _readCost ? best_ - _readCost : 0;                 \
     } while(0)
 
+#if TC10_START
+/* -DTC10_START=1: rtos_startTask with a stack of 256, 1024 and (where the RAM allows) 4096
+   bytes, and rtos_reapTask. The started task is above the benchmark task, so the row holds
+   the start (with RTOS_CFG_STACK_CHECK the fill of the stack), the switch to the new task,
+   its rtos_exit and the switch back; the difference between the rows is the fill alone.
+   The fill's place matters for the interrupt latency: see tc12 with -DTC12_START=1. */
+# define TASK_START     RTOS_CFG_NUM_TASKS              /* the slot added for it, the highest */
+# ifdef __AVR__
+#  define START_MAX     1024u
+# else
+#  define START_MAX     4096u
+# endif
+static uint8_t _startStack[START_MAX] __attribute__((aligned(RTOS_PORT_STACK_ALIGN)));
+static uint8_t _startErr;                   /* 1 + the row whose start or reap failed */
+static void startedTask(void *arg) { (void)arg; rtos_exit(); }
+
+static void benchStart(void)
+{
+    static const uint16_t size[3] = { 512u, 1024u, 4096u };
+    unsigned k, i;
+    for(k = 0; k < 3; ++k)
+    {
+        uint32_t best = 0xFFFFFFFFul, bestReap = 0xFFFFFFFFul;
+        bool ok = true;
+        if(size[k] > START_MAX)
+            break;
+        for(i = 0; i < 16; ++i)
+        {
+            uint32_t t0 = board_cycles(), dt;
+            ok = rtos_startTask(TASK_START, startedTask, NULL, _startStack, size[k]) == RTOS_OK  &&  ok;
+            dt = CYC(board_cycles() - t0);
+            if(dt < best) best = dt;
+            t0 = board_cycles();
+            ok = rtos_reapTask(TASK_START) == RTOS_OK  &&  ok;
+            dt = CYC(board_cycles() - t0);
+            if(dt < bestReap) bestReap = dt;
+        }
+        if(!ok)
+        {
+            _startErr = (uint8_t)(k + 1u);  /* the row is left out and the report says so */
+            break;
+        }
+        _api[16u + k] = best > _readCost ? best - _readCost : 0;
+        if(k == 0)
+            _api[19] = bestReap > _readCost ? bestReap - _readCost : 0;
+    }
+}
+#endif
+
 static void benchApi(void)
 {
     uint8_t item = 0, item2[2] = {0, 0};
@@ -395,6 +449,9 @@ static void benchApi(void)
     }
 #endif
     MEASURE(7, { pBlock = rtos_poolAlloc(&_pool, RTOS_NO_WAIT); rtos_poolFree(&_pool, pBlock); });
+#if TC10_START
+    benchStart();
+#endif
 #if RTOS_CFG_EVGROUPS
     MEASURE(8, { rtos_evgroupSet(&_evg, 1); (void)rtos_evgroupWait(&_evg, 1, RTOS_WAIT_ANY | RTOS_WAIT_CLEAR, RTOS_NO_WAIT); });
 #endif
@@ -452,7 +509,7 @@ static void taskBusy(void *arg)
             if(_calReq != 0)
             {
                 _calCc1 = board_cycles();
-                __asm__ __volatile__ ("memw" : : : "memory");
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* memw on the Xtensa, dmb on the Cortex-M */
                 _calAck = 1;
                 while(_calReq != 0)
                     ;
@@ -487,16 +544,16 @@ static void calibrateCounters(void)
     for(i=0; i<16; ++i)
     {
         uint32_t t0, t1;
-        __asm__ __volatile__ ("memw" : : : "memory");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* memw on the Xtensa, dmb on the Cortex-M */
         t0 = board_cycles();
         _calReq = 1;
-        __asm__ __volatile__ ("memw" : : : "memory");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* memw on the Xtensa, dmb on the Cortex-M */
         while(_calAck == 0)
             ;
         t1 = board_cycles();
         offs[i] = (int32_t)_calCc1 - (int32_t)(t0 + (t1 - t0) / 2u);
         _calReq = 0;
-        __asm__ __volatile__ ("memw" : : : "memory");
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* memw on the Xtensa, dmb on the Cortex-M */
         while(_calAck != 0)
             ;
     }
@@ -535,7 +592,7 @@ static void benchCross(uint8_t busy)
             uint32_t t0, t1, stamp;
             _highStamp = 0;
             _highDone = 0;
-            __asm__ __volatile__ ("memw" : : : "memory");
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* memw on the Xtensa, dmb on the Cortex-M */
             t0 = board_cycles();
             signalHigh(mode);
             t1 = board_cycles();
@@ -619,12 +676,13 @@ static void putStackUsed(const char *name, uint8_t task)
 
 static void report(void)
 {
-    static const char * const apiName[16] =
+    static const char * const apiName[API_ROWS] =
     {
         "critical section", "getTick", "sem give+take", "notify set+wait",
         "mutex lock+unlock", "queue send+recv", "mbox post+fetch", "pool alloc+free",
         "evgroup set+wait", "timer start+stop", "events post+wait", "getStackFree",
         "getTimeUs", "getCpuLoad", "sem give+take, ceiling held", "stream write+read 16 B",
+        "startTask+exit, stack 512", "startTask+exit, stack 1024", "startTask+exit, stack 4096", "reapTask",
     };
     static const char * const switchName[4] = { "sem", "notify", "queue", "events" };
     unsigned i;
@@ -643,7 +701,13 @@ static void report(void)
     uart_puts(" (cycles; 1 cycle = ");        uart_putU32(NS_OF_CYCLES(1000) );
     uart_puts(" ps)\r\n  api (one call pair, no switch, min of "); uart_putU32(API_ITERS);
     uart_puts("):\r\n");
-    for(i=0; i<16; ++i)
+#if TC10_START
+    if(_startErr != 0)
+    {
+        uart_puts("    startTask row "); uart_putU32(_startErr); uart_puts(" failed: start or reap not RTOS_OK\r\n");
+    }
+#endif
+    for(i=0; i<API_ROWS; ++i)
     {
         if(_api[i] == 0  &&  i != 0)
             continue;

@@ -40,7 +40,7 @@ void rtos_evgroupSetFromIsr(rtos_evgroup_t *pG, rtos_evt_t bits)
     for(i=RTOS_NUM_TASKS-1; i>=1; --i)
     {
         rtos_tcb_t * const pT = &rtos_tcbAry[i];
-        if(pG->waiters & pT->bit)
+        if(RTOS_KERNEL_WAITS_ON(pT, &pG->waiters))
         {
             const rtos_evt_t got = match(pG->bits, pT->evtWait, pT->flags);
             if(got != 0)

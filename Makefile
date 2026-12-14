@@ -20,6 +20,11 @@ BOARD   ?= mega2560
 ARCH_mega2560 = avr
 ARCH_uno      = avr
 ARCH_esp32    = xtensa
+ARCH_esp32s3  = xtensa
+ARCH_pico2w   = arm
+ARCH_mps2-an505 = arm
+ARCH_blackpill_f401 = arm
+ARCH_netduinoplus2 = arm
 ARCH = $(ARCH_$(BOARD))
 ifeq ($(ARCH),)
   $(error Unknown BOARD '$(BOARD)'; known: $(patsubst ARCH_%,%,$(filter ARCH_%,$(.VARIABLES))))

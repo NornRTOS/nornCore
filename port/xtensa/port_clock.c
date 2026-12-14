@@ -16,6 +16,18 @@
 
 #include "rtos.h"
 
+#if defined(PORT_SOC_ESP32S3)
+/* ESP32-S3: the crystal, 40 MHz, as the ROM leaves it. The PLL (SYSTEM_SYSCLK_CONF,
+   SYSTEM_CPU_PER_CONF, rom_i2c_writeReg on block 0x66 host 1) and the S3's rtc_init come
+   with nornInternal/nornCore/port_plan.md step 2, on the board. */
+# if F_CPU != 40000000ul
+#  error ESP32-S3: CPU_MHZ must be 40 until port_plan.md step 2 (the PLL)
+# endif
+void rtos_port_clockInit(void)
+{
+}
+#else
+
 
 /*
  * Defines
@@ -246,3 +258,4 @@ void rtos_port_clockInit(void)
     RTC_CNTL_STORE5 = (80000000ul >> 12) | ((80000000ul >> 12) << 16);
 #endif
 }
+#endif  /* PORT_SOC_ESP32S3 */

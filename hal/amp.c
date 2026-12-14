@@ -1,7 +1,14 @@
 /**
  * @file amp.c
- * Message link between the two cores through the shared memory window.
+ * Message link between the two cores through the shared memory window. Nothing of the
+ * chip here: the port starts core 1, carries the cross-core interrupt and orders the
+ * memory accesses (rtos_port_startAppCpu, rtos_port_attachCrossCore,
+ * rtos_port_signalOtherCore, rtos_port_ackCrossCore, rtos_port_barrier).
  */
+
+#include "rtos.h"
+
+#if defined(RTOS_PORT_AMP) && RTOS_PORT_AMP
 
 #include <string.h>
 #include "amp.h"
@@ -30,12 +37,7 @@ static amp_shared_t *_pShared;
 static amp_ring_t *_pRx, *_pTx;
 static rtos_sem_t _semRx = RTOS_SEM_INIT_BINARY(0);
 
-#define CPU_INT_CROSS   13u
-
-static inline void barrier(void)
-{
-    __asm__ __volatile__ ("memw" : : : "memory");
-}
+#define barrier()       rtos_port_barrier()
 
 static void crossCoreIsr(void)
 {
@@ -43,18 +45,36 @@ static void crossCoreIsr(void)
     rtos_semGiveFromIsr(&_semRx);
 }
 
+amp_fault_t *amp_faultSlot(void)
+{
+    return (amp_fault_t *)(_shared_start + (uintptr_t)_shared_size - sizeof(amp_fault_t));
+}
+
+bool amp_coreFault(amp_fault_t *pOut)
+{
+    amp_fault_t * const pSlot = amp_faultSlot();
+    barrier();
+    if(pSlot->magic != AMP_FAULT_MAGIC)
+        return false;
+    *pOut = *pSlot;
+    pSlot->magic = 0;
+    barrier();
+    return true;
+}
+
 void amp_init(void)
 {
-    RTOS_CHECK((uintptr_t)_shared_size >= sizeof(amp_shared_t), (uintptr_t)_shared_size, sizeof(amp_shared_t));
+    RTOS_CHECK((uintptr_t)_shared_size >= sizeof(amp_shared_t) + sizeof(amp_fault_t), (uintptr_t)_shared_size, sizeof(amp_shared_t));
     _pShared = (amp_shared_t *)_shared_start;
     if(rtos_port_coreId() == 0)
     {
         memset(_pShared, 0, sizeof(*_pShared));
+        amp_faultSlot()->magic = 0;             /* no record from an earlier run of core 1 */
         barrier();
         _pShared->magic = AMP_MAGIC;
         _pRx = &_pShared->toCore0;
         _pTx = &_pShared->toCore1;
-        rtos_port_attachInterrupt(CPU_INT_CROSS, RTOS_PORT_SRC_FROM_CPU0, crossCoreIsr);
+        rtos_port_attachCrossCore(crossCoreIsr);
         RTOS_CHECK(amp_core1_image != NULL  &&  &amp_core1_image_size != NULL, (uintptr_t)amp_core1_image, 0);
         rtos_port_startAppCpu(amp_core1_image, amp_core1_image_size);
     }
@@ -64,7 +84,7 @@ void amp_init(void)
             ;
         _pRx = &_pShared->toCore1;
         _pTx = &_pShared->toCore0;
-        rtos_port_attachInterrupt(CPU_INT_CROSS, RTOS_PORT_SRC_FROM_CPU1, crossCoreIsr);
+        rtos_port_attachCrossCore(crossCoreIsr);
     }
 }
 
@@ -140,3 +160,7 @@ bool amp_receive(amp_msg_t *pMsg, rtos_tick_t timeout)
             return false;
     }
 }
+
+#else
+typedef int amp_unused_t;
+#endif  /* RTOS_PORT_AMP */

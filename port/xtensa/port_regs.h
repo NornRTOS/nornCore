@@ -2,8 +2,8 @@
 #define PORT_REGS_INCLUDED
 /**
  * @file port_regs.h
- * Xtensa LX6 special register bits and ESP32 peripheral addresses used by the port and
- * the HAL. Usable from C and assembler.
+ * Xtensa LX6/LX7 special register bits used by the port and the HAL, and the chip's
+ * peripheral addresses through soc_esp32.h or soc_esp32s3.h. Usable from C and assembler.
  */
 
 /* PS register fields. */
@@ -75,17 +75,14 @@
    starts it, with the fake caller's a0..a3 in the 16 bytes below. */
 #define PORT_INIT_FRMSZ     32
 
-/* Peripheral register base addresses (ESP32 TRM). */
-#define DR_REG_DPORT_BASE   0x3FF00000
-#define DR_REG_UART_BASE    0x3FF40000
-#define DR_REG_GPIO_BASE    0x3FF44000
-#define DR_REG_RTCCNTL_BASE 0x3FF48000
-#define DR_REG_IO_MUX_BASE  0x3FF49000
-#define DR_REG_TIMG0_BASE   0x3FF5F000
-#define DR_REG_TIMG1_BASE   0x3FF60000
-
-/* Watchdog write protection key. */
-#define WDT_WKEY            0x50D83AA1
+/* Peripheral register addresses and the chip specific numbers: the ESP32's (soc_esp32.h)
+   or the ESP32-S3's (soc_esp32s3.h, PORT_SOC_ESP32S3 from arch.mk). The CPU side above is
+   the same on both (nornInternal/nornCore/port_plan.md has the table of differences). */
+#if defined(PORT_SOC_ESP32S3)
+# include "soc_esp32s3.h"
+#else
+# include "soc_esp32.h"
+#endif
 
 #ifndef __ASSEMBLER__
 # include <stdint.h>

@@ -21,7 +21,7 @@ void uart_init(uint32_t baud)
     UBRR0H = (uint8_t)(ubrr >> 8);
     UBRR0L = (uint8_t)ubrr;
     UCSR0A = 0;
-    UCSR0B = _BV(RXEN0) | _BV(TXEN0);
+    UCSR0B = (uint8_t)((UCSR0B & _BV(RXCIE0)) | _BV(RXEN0) | _BV(TXEN0));   /* a receive callback keeps its interrupt */
     UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
 }
 

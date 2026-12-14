@@ -36,6 +36,12 @@
     nornInternal/nornCore/smp_plan.md) is the default: one core. The application may set RTOS_CFG_SMP itself. */
 #define RTOS_PORT_CORES         1u
 #define RTOS_PORT_SMP_DEFAULT   (RTOS_PORT_CORES > 2u)
+
+/* No hardware for a stack guard (port/CONTRACT.md: an option the port cannot provide is
+   an error, never a silent no-op); the canary, RTOS_CFG_STACK_CHECK, is what there is. */
+#if defined(RTOS_CFG_STACK_GUARD) && RTOS_CFG_STACK_GUARD
+# error "port/avr: RTOS_CFG_STACK_GUARD needs a hardware guard the AVR does not have; use RTOS_CFG_STACK_CHECK"
+#endif
 #ifndef RTOS_CFG_SMP
 # define RTOS_CFG_SMP           RTOS_PORT_SMP_DEFAULT
 #endif

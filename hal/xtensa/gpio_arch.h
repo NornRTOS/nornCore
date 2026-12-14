@@ -2,12 +2,14 @@
 #define GPIO_ARCH_INCLUDED
 /**
  * @file gpio_arch.h
- * ESP32 implementation of the GPIO API in hal/gpio.h. A pin is a GPIO number 0..39.
- * Output and direction use the W1TS/W1TC registers, which are atomic in hardware. The
- * IO_MUX of the pad is switched to the GPIO function, and the GPIO matrix is left at its
- * reset state where GPIO_OUT drives the pad directly.
+ * ESP32 and ESP32-S3 implementation of the GPIO API in hal/gpio.h. A pin is a GPIO
+ * number (0..39 on the ESP32, 0..48 on the S3, soc_*.h). Output and direction use the
+ * W1TS/W1TC registers, which are atomic in hardware. The IO_MUX of the pad is switched to
+ * the GPIO function, and the GPIO matrix is left at its reset state where GPIO_OUT drives
+ * the pad directly.
  *
- * GPIO 34..39 are input only and have no pull-ups.
+ * ESP32: GPIO 34..39 are input only and have no pull-ups. ESP32-S3: GPIO 22..25 do not
+ * exist, 26..32 are the flash's, 33..37 the PSRAM's on an R8 module.
  */
 
 #include <stdint.h>
@@ -34,11 +36,16 @@ typedef struct gpio_pin
 #define GPIO_IN             PORT_REG(DR_REG_GPIO_BASE + 0x3C)
 #define GPIO_IN1            PORT_REG(DR_REG_GPIO_BASE + 0x40)
 
-#define IO_MUX_MCU_SEL_GPIO (2u << 12)
+#define IO_MUX_MCU_SEL_GPIO ((uint32_t)SOC_IO_MUX_FUNC_GPIO << 12)
 #define IO_MUX_FUN_IE       (1u << 9)
 #define IO_MUX_FUN_WPU      (1u << 8)
 #define IO_MUX_FUN_DRV_20MA (2u << 10)
 
+#if defined(PORT_SOC_ESP32S3)
+/** The S3's IO_MUX registers are regular: 0x04 + 4 * pad. */
+# define SOC_IO_MUX_REG(num)    (DR_REG_IO_MUX_BASE + 0x04u + 4u * (num))
+#else
+# define SOC_IO_MUX_REG(num)    (DR_REG_IO_MUX_BASE + gpio_ioMuxOffset[num])
 /** IO_MUX register offset of each GPIO pad (0 = pad does not exist). */
 static const uint8_t gpio_ioMuxOffset[40] =
 {
@@ -47,10 +54,11 @@ static const uint8_t gpio_ioMuxOffset[40] =
     0x78, 0x7C, 0x80, 0x8C, 0x00, 0x24, 0x28, 0x2C, 0x00, 0x00,   /* 20..29 */
     0x00, 0x00, 0x1C, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0C, 0x10,   /* 30..39 */
 };
+#endif
 
 static inline void gpio_setIoMux(uint8_t num, uint32_t flags)
 {
-    PORT_REG(DR_REG_IO_MUX_BASE + gpio_ioMuxOffset[num]) = IO_MUX_MCU_SEL_GPIO | flags;
+    PORT_REG(SOC_IO_MUX_REG(num)) = IO_MUX_MCU_SEL_GPIO | flags;
 }
 
 static inline void gpio_output(const gpio_pin_t *p)

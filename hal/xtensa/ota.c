@@ -178,6 +178,16 @@ static void shaFinal(sha256_t *s, uint8_t out[32])
 
 static ota_table_t _table;
 static int _ruling = -1;
+/* _table, _ruling and readTable's buffer are one of each. What keeps two tasks out of them
+   without a lock held over the flash operations:
+   - the running slot's state is read once and kept (_state), so asking for it does not
+     touch the table again;
+   - that first read and a confirming write are claimed with _tableBusy; a task that finds
+     it taken gets OTA_ERR_BUSY and asks again;
+   - ota_end, the only other user, is the owner of a write, and a write begins only when
+     the state is known to be "confirmed": by then the two above leave the table alone. */
+static uint8_t _tableBusy;
+static int _state;                          /* the running slot's state; 0: not read yet */
 
 static bool tableValid(const ota_table_t *t)
 {
@@ -226,31 +236,52 @@ int ota_runningSlot(void)
     return (RTC_STORE2 & 0xFFFFFF00ul) == OTA_RTC_MAGIC ? (int)(RTC_STORE2 & 1u) : OTA_ERR_NO_SELECTOR;
 }
 
+static bool tableClaim(void)
+{
+    const rtos_port_cs_t cs = rtos_port_enterCritical();
+    const bool free = !_tableBusy;
+    _tableBusy = 1;
+    rtos_port_exitCritical(cs);
+    return free;
+}
+
 int ota_runningState(void)
 {
     const int slot = ota_runningSlot();
     int r;
     if(slot < 0)
         return slot;
-    if((r = readTable()) != OTA_OK)
-        return r;
-    return (int)_table.slot[slot].state;
+    if(_state != 0)
+        return _state;
+    if(!tableClaim())
+        return OTA_ERR_BUSY;
+    if((r = readTable()) == OTA_OK)
+        r = _state = (int)_table.slot[slot].state;
+    _tableBusy = 0;
+    return r;
 }
 
 int ota_confirm(void)
 {
     const int slot = ota_runningSlot();
-    int r;
-    if(slot < 0)
-        return slot;
-    if((r = readTable()) != OTA_OK)
+    int r = ota_runningState();
+    if(r < 0)
         return r;
-    if(_table.slot[slot].state == OTA_SLOT_CONFIRMED)
+    if(r == OTA_STATE_CONFIRMED)
         return OTA_OK;
-    _table.slot[slot].state = OTA_SLOT_CONFIRMED;
-    _table.active = (uint32_t)slot;
-    _table.trialsLeft = 0;
-    return writeTable();
+    if(!tableClaim())
+        return OTA_ERR_BUSY;
+    if((r = readTable()) == OTA_OK  &&  _table.slot[slot].state != OTA_SLOT_CONFIRMED)
+    {
+        _table.slot[slot].state = OTA_SLOT_CONFIRMED;
+        _table.active = (uint32_t)slot;
+        _table.trialsLeft = 0;
+        r = writeTable();
+    }
+    if(r == OTA_OK)
+        _state = OTA_STATE_CONFIRMED;
+    _tableBusy = 0;
+    return r;
 }
 
 
@@ -260,7 +291,8 @@ int ota_confirm(void)
 
 static struct
 {
-    int active;                 /**< a write is in progress */
+    uint8_t active;             /**< a write is in progress */
+    uint8_t owner;              /**< the task that began it: the only one that may go on with it */
     uint32_t slot;              /**< the slot being written */
     uint32_t base;              /**< its flash offset */
     uint8_t header[HEADER_BYTES];
@@ -303,20 +335,40 @@ static int flushPage(void)
     return OTA_OK;
 }
 
+/** The write is the calling task's. One task writes at a time and its calls come one after
+    the other, so the write itself needs no lock: only the claim in ota_begin is atomic. */
+static bool mine(void)
+{
+    return _w.active  &&  _w.owner == rtos_getCurrentTask();
+}
+
 int ota_begin(void)
 {
-    const int running = ota_runningSlot();
-    int r;
+    rtos_port_cs_t cs;
+    int running, r;
+    bool taken;
+    running = ota_runningSlot();
     if(running < 0)
         return running;
-    if((r = readTable()) != OTA_OK)
+    if((r = ota_runningState()) < 0)
         return r;
+    if(r != OTA_STATE_CONFIRMED)
+        return OTA_ERR_STATE;                           /* a trial: the other slot is the way back */
+    cs = rtos_port_enterCritical();
+    taken = _w.active;
+    if(!taken)
+    {
+        _w.active = 1;
+        _w.owner = rtos_getCurrentTask();
+    }
+    rtos_port_exitCritical(cs);
+    if(taken)
+        return OTA_ERR_BUSY;
     _w.slot = (uint32_t)running ^ 1u;
     _w.base = _w.slot == 0 ? OTA_SLOT_A : OTA_SLOT_B;
     _w.headerFill = 0; _w.pos = 0; _w.pageFill = 0; _w.ramLength = 0; _w.flashLength = 0;
     _w.nextErase = _w.base;
     _w.pageAddr = _w.base;
-    _w.active = 1;
     if(ROM_CHIP_SIZE < OTA_SLOT_B + OTA_SLOT_SIZE)
         ROM_CHIP_SIZE = OTA_SLOT_B + OTA_SLOT_SIZE;    /* the ROM's idea of the chip may be smaller */
     shaInit(&_w.sha);
@@ -331,7 +383,7 @@ static uint32_t le32(const uint8_t *p)
 int ota_write(const void *data, size_t n)
 {
     const uint8_t *p = data;
-    if(!_w.active)
+    if(!mine())
         return OTA_ERR_STATE;
     while(n != 0)
     {
@@ -341,17 +393,17 @@ int ota_write(const void *data, size_t n)
             if(_w.headerFill == HEADER_BYTES)
             {
                 if(le32(_w.header) != IMAGE_MAGIC  ||  le32(_w.header + 4) != 2u)
-                    return OTA_ERR_FORMAT;
+                    goto malformed;
                 _w.ramLength = le32(_w.header + 8);
                 _w.flashLength = le32(_w.header + 12);
                 if(_w.ramLength == 0  ||  _w.ramLength > OTA_SLOT_FLASH_OFF
                    ||  _w.flashLength > OTA_SLOT_SIZE - OTA_SLOT_FLASH_OFF)
-                    return OTA_ERR_FORMAT;
+                    goto malformed;
             }
             continue;
         }
         if(_w.pos >= _w.ramLength + _w.flashLength)
-            return OTA_ERR_FORMAT;                      /* more than the header said */
+            goto malformed;                             /* more than the header said */
         if(_w.pageFill == 0)
         {
             _w.pageAddr = partBase() + partOffset();
@@ -377,6 +429,9 @@ int ota_write(const void *data, size_t n)
         }
     }
     return OTA_OK;
+malformed:
+    _w.active = 0;                                      /* the write is over: nothing more goes into the slot */
+    return OTA_ERR_FORMAT;
 }
 
 int ota_end(void)
@@ -384,19 +439,22 @@ int ota_end(void)
     uint8_t digest[32];
     uint32_t i;
     int r;
-    if(!_w.active)
+    if(!mine())
         return OTA_ERR_STATE;
-    _w.active = 0;
+    /* The write stays this task's until the table is written: nobody begins another one
+       meanwhile, and nobody else is in the table (see _tableBusy). */
+    r = OTA_ERR_FORMAT;
     if(_w.headerFill < HEADER_BYTES  ||  _w.pos != _w.ramLength + _w.flashLength)
-        return OTA_ERR_FORMAT;
+        goto done;
     if((r = flushPage()) != OTA_OK)
-        return r;
+        goto done;
     shaFinal(&_w.sha, digest);
+    r = OTA_ERR_HASH;
     for(i=0; i<32; ++i)
         if(digest[i] != _w.header[16 + i])
-            return OTA_ERR_HASH;
+            goto done;
     if((r = readTable()) != OTA_OK)
-        return r;
+        goto done;
     _table.slot[_w.slot].state = OTA_SLOT_TRIAL;
     _table.slot[_w.slot].ramLength = _w.ramLength;
     _table.slot[_w.slot].flashLength = _w.flashLength;
@@ -406,12 +464,16 @@ int ota_end(void)
         _table.slot[_w.slot].signature[i] = _w.header[48 + i];   /* checked by the selector at boot */
     _table.active = _w.slot;
     _table.trialsLeft = OTA_TRIALS;
-    return writeTable();
+    r = writeTable();
+done:
+    _w.active = 0;
+    return r;
 }
 
 void ota_abort(void)
 {
-    _w.active = 0;
+    if(mine())
+        _w.active = 0;
 }
 
 uint32_t ota_written(void)

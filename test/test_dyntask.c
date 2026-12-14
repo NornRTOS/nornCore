@@ -39,6 +39,14 @@
 #define T3 3u
 
 static uint8_t _stack1[1], _stack2[1], _stackDyn[1], _stackDyn3[1];
+#if RTOS_CFG_RR_SLOTS
+# define M4 4u                                  /* extra ids: members of slot T1 */
+# define M5 5u
+# define M6 6u
+static uint8_t _stackM4[1], _stackM5[1], _stackM6[1];
+static volatile unsigned _memberRuns[RTOS_NUM_TASKS];
+static volatile bool _exitPrimary, _exitMembers;
+#endif
 static int _scenario;
 static volatile unsigned _t2Runs, _dynRuns, _dyn3Runs;
 static volatile rtos_evt_t _dynGot;
@@ -120,6 +128,24 @@ static void dyn3Task(void *arg)
     ++ _dyn3Runs;
     rtos_exit();
 }
+
+#if RTOS_CFG_RR_SLOTS
+/** Scenario 10: a member of slot T1. Ticks and counts until told to exit; M4 exits on its
+    own after four ticks. */
+static void member(void *arg)
+{
+    const uint8_t me = (uint8_t)(uintptr_t)arg;
+    for(;;)
+    {
+        ++ _memberRuns[me];
+        rtos_host_tick();
+        if(me == M4  &&  _memberRuns[me] == 4)
+            rtos_exit();
+        if(me == T1 ? _exitPrimary : _exitMembers)
+            rtos_exit();
+    }
+}
+#endif
 
 void test_idleHook(void)
 {
@@ -295,8 +321,11 @@ static void task2script(void *arg)
         break;
 
     case 3:
+        _stackDyn[0] = 0x11;            /* a refused start leaves the caller's area alone */
         expectErr("own slot", rtos_startTask(T2, dynTask, NULL, _stackDyn, sizeof(_stackDyn)), RTOS_ERR_BUSY);
         expectErr("live slot", rtos_startTask(T1, dynTask, NULL, _stackDyn, sizeof(_stackDyn)), RTOS_ERR_BUSY);
+        if(_stackDyn[0] != 0x11)
+            fail("a refused start wrote the stack area");
         expectErr("idle slot", rtos_startTask(0, dynTask, NULL, _stackDyn, sizeof(_stackDyn)), RTOS_ERR_ARG);
         expectErr("slot out of range", rtos_startTask(RTOS_NUM_TASKS, dynTask, NULL, _stackDyn, sizeof(_stackDyn)), RTOS_ERR_ARG);
         expectErr("NULL function", rtos_startTask(T3, NULL, NULL, _stackDyn, sizeof(_stackDyn)), RTOS_ERR_ARG);
@@ -329,6 +358,70 @@ static void task2script(void *arg)
         fail("rtos_exit from an ISR returned");
         break;
 
+#if RTOS_CFG_RR_SLOTS
+    case 10:
+    {
+        /* Members started at run time into T1's slot, which T1 runs in. */
+        unsigned runs1, runs5, runs6;
+        expectErr("start member M4", rtos_startTaskInSlot(M4, T1, 2, member, (void *)(uintptr_t)M4, _stackM4, sizeof(_stackM4)), RTOS_OK);
+        expectErr("start member M5", rtos_startTaskInSlot(M5, T1, 2, member, (void *)(uintptr_t)M5, _stackM5, sizeof(_stackM5)), RTOS_OK);
+        _stackM6[0] = 0x11;             /* a refused start leaves the caller's area alone */
+        expectErr("member id in use", rtos_startTaskInSlot(M5, T1, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_BUSY);
+        expectErr("group full", rtos_startTaskInSlot(M6, T1, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_BUSY);
+        if(_stackM6[0] != 0x11)
+            fail("a refused member start wrote the stack area");
+        expectErr("a slot id as member id", rtos_startTaskInSlot(T3, T1, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_ARG);
+        expectErr("member id out of range", rtos_startTaskInSlot(RTOS_NUM_TASKS, T1, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_ARG);
+        expectErr("idle slot", rtos_startTaskInSlot(M6, 0, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_ARG);
+        expectErr("slot out of range", rtos_startTaskInSlot(M6, RTOS_KERNEL_SLOTS_END, 2, member, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_ARG);
+        expectErr("NULL function", rtos_startTaskInSlot(M6, T1, 2, NULL, NULL, _stackM6, sizeof(_stackM6)), RTOS_ERR_ARG);
+        expectErr("tiny stack", rtos_startTaskInSlot(M6, T1, 2, member, NULL, _stackM6, 0), RTOS_ERR_ARG);
+
+        rtos_delay(14);                 /* the slot rotates T1, M4, M5 with a slice of 2; M4 exits after 4 ticks */
+        if(_memberRuns[T1] == 0  ||  _memberRuns[M5] == 0  ||  _memberRuns[M4] != 4)
+            fail("the members did not take turns");
+        expectState(M4, RTOS_TASK_TERMINATED, "M4's exit");
+        expectState(M5, RTOS_TASK_READY, "M5 behind T1");
+        expectErr("reap M4", rtos_reapTask(M4), RTOS_OK);
+        expectState(M4, RTOS_TASK_NONE, "the reap");
+        expectErr("start M6 in M4's place", rtos_startTaskInSlot(M6, T1, 2, member, (void *)(uintptr_t)M6, _stackM6, sizeof(_stackM6)), RTOS_OK);
+
+        _exitPrimary = true;            /* the primary leaves: the members go on in the slot */
+        runs5 = _memberRuns[M5]; runs6 = _memberRuns[M6];
+        rtos_delay(8);
+        expectState(T1, RTOS_TASK_TERMINATED, "the primary's exit");
+        if(_memberRuns[M5] <= runs5  ||  _memberRuns[M6] <= runs6)
+            fail("the members stopped when the primary exited");
+        expectErr("reap the primary", rtos_reapTask(T1), RTOS_OK);
+        expectState(T1, RTOS_TASK_NONE, "the primary's reap");
+        runs5 = _memberRuns[M5]; runs6 = _memberRuns[M6];
+        rtos_delay(6);
+        if(_memberRuns[M5] <= runs5  ||  _memberRuns[M6] <= runs6)
+            fail("the members stopped when the primary was reaped");
+        expectErr("group full with the primary reaped", rtos_startTaskInSlot(M4, T1, 2, member, NULL, _stackM4, sizeof(_stackM4)), RTOS_ERR_BUSY);
+
+        _exitPrimary = false;           /* a primary back among its members */
+        expectErr("restart the primary", rtos_startTask(T1, member, (void *)(uintptr_t)T1, _stack1, sizeof(_stack1)), RTOS_OK);
+        runs1 = _memberRuns[T1];
+        rtos_delay(8);
+        if(_memberRuns[T1] <= runs1)
+            fail("the restarted primary did not run");
+
+        _exitMembers = true;            /* and all of them out */
+        _exitPrimary = true;
+        rtos_delay(8);
+        expectState(M5, RTOS_TASK_TERMINATED, "M5's exit");
+        expectState(M6, RTOS_TASK_TERMINATED, "M6's exit");
+        expectState(T1, RTOS_TASK_TERMINATED, "T1's exit");
+        expectErr("reap M5", rtos_reapTask(M5), RTOS_OK);
+        expectErr("reap M6", rtos_reapTask(M6), RTOS_OK);
+        expectErr("reap T1", rtos_reapTask(T1), RTOS_OK);
+        expectErr("start M4 into the empty slot", rtos_startTaskInSlot(M4, T1, 2, member, (void *)(uintptr_t)M4, _stackM4, sizeof(_stackM4)), RTOS_OK);
+        pass();
+        break;
+    }
+#endif
+
     default:
         fail("unknown scenario for T2");
     }
@@ -340,6 +433,13 @@ static int runScenario(int n)
     rtos_init();
     switch(n)
     {
+#if RTOS_CFG_RR_SLOTS
+    case 10:
+        rtos_createTask(T1, member, (void *)(uintptr_t)T1, _stack1, sizeof(_stack1));
+        rtos_setTimeSlice(T1, 2);
+        rtos_createTask(T2, task2script, NULL, _stack2, sizeof(_stack2));
+        break;
+#endif
     case 2:
     case 6:
         rtos_createTask(T2, task2script, NULL, _stack2, sizeof(_stack2));
@@ -360,7 +460,11 @@ static int runScenario(int n)
     return 1;
 }
 
-#define NUM_SCENARIOS 9
+#if RTOS_CFG_RR_SLOTS
+# define NUM_SCENARIOS 10               /* 10: members started at run time (phase 9) */
+#else
+# define NUM_SCENARIOS 9
+#endif
 
 int main(int argc, char **argv)
 {

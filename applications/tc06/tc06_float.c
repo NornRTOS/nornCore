@@ -147,7 +147,7 @@ static void taskLoop(void *arg)
             uart_putc('/');                uart_putU32(_seriesErrors);
             uart_putc('/');                uart_putU32(_loopErrors);
             uart_puts(" isr=");            uart_putU32(_isrCount);
-#if defined(BOARD_IS_ESP32)
+#if defined(BOARD_IS_ESP32)  ||  defined(__arm__)
             uart_puts(" fpuSwitches=");    uart_putU32(rtos_port_fpuSwitchCount());
             tc_expectRange("fpuSwitches", rtos_port_fpuSwitchCount(), 100, 0xFFFFFFFFul);
 #endif

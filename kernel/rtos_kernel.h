@@ -41,6 +41,10 @@
  * Global type definitions
  */
 
+/** The mutex count per task exists for the dynamic tasks (a task may not exit holding
+    one) and for the slots (no rotation while holding one). */
+#define RTOS_KERNEL_MUTEX_HELD      (RTOS_CFG_DYNAMIC_TASKS || RTOS_CFG_RR_SLOTS)
+
 /** The task control block. The context field must stay first: the AVR port addresses it
     with offset 0 from assembly code. */
 typedef struct rtos_tcb
@@ -75,10 +79,103 @@ typedef struct rtos_tcb
     uint8_t flags;                  /**< RTOS_TF_* bits. */
     uint8_t cntOverrun;             /**< Saturating count of period overruns. */
     uint8_t waitKind;               /**< RTOS_WAIT_* while blocked, else RTOS_WAIT_NONE. */
-#if RTOS_CFG_DYNAMIC_TASKS
-    uint8_t mutexHeld;              /**< Mutexes owned; a task may not exit with one. */
+#if RTOS_KERNEL_MUTEX_HELD
+    uint8_t mutexHeld;              /**< Mutexes owned; a task may not exit with one, and (RTOS_CFG_RR_SLOTS) its slot does not rotate while it holds one. */
+#endif
+#if RTOS_CFG_RR_SLOTS
+    uint8_t id;                     /**< Task id = index in rtos_tcbAry. prio is the slot: the id for ids up to RTOS_CFG_NUM_TASKS, the slot joined for the extra members. */
+    uint8_t flags2;                 /**< RTOS_TF2_* bits (the flags byte is full). */
+    uint16_t rrSlice;               /**< Ticks per turn when siblings are ready; 0: runs until it blocks. */
+    uint16_t rrLeft;                /**< Ticks left of the current turn. */
+    uint16_t waitSeq;               /**< Order of blocking, for FIFO among the siblings waiting on one object. */
+    struct rtos_tcb *pRqNext;       /**< Ready ring of the slot (the ready members, the running one included; on SMP a running member is a ring of one of its own); NULL when not ready. */
+    struct rtos_tcb *pRqPrev;
+    struct rtos_tcb *pGrpNext;      /**< Group ring: every member of the slot, anchored at the primary (rtos_tcbAry[slot]). */
+#if RTOS_CFG_SMP
+    uint8_t runningCore;            /**< The core running this member, RTOS_NO_CORE when none does (dequeue on dispatch). */
+#endif
 #endif
 } rtos_tcb_t;
+
+/** RTOS_CFG_RR_SLOTS on SMP: dequeue on dispatch. A slot's ring holds the members that are
+    ready and not running; its bit in the ready mask is set exactly while the ring is not
+    empty. A running member is out of the ring (pRqNext points at itself) and runningCore
+    says where; members of one slot run on several cores at once. On one core the running
+    member stays in the ring and is its head (rr-slots plan §15). */
+#define RTOS_KERNEL_RR_SMP      (RTOS_CFG_RR_SLOTS  &&  RTOS_CFG_SMP)
+
+/** RTOS_CFG_RR_SLOTS: the turn ended while the task held a mutex; the rotation is done at
+    the unlock that releases the last one. */
+#define RTOS_TF2_RR_PENDING     0x01u
+#define RTOS_TF2_RR_EXPIRED     0x02u   /**< SMP: the turn ended (core 0's tick, rtos_yield, the unlock of a RR_PENDING turn); this core's pick puts the task last in its ring, or defers (RR_PENDING). */
+
+/** One past the last slot (priority): the ids of the primary tasks are below it. Equal to
+    RTOS_NUM_TASKS without RTOS_CFG_NUM_EXTRA_TASKS, so that the checks against it compile
+    to what they did before the option. */
+#define RTOS_KERNEL_SLOTS_END       (RTOS_CFG_NUM_TASKS + 1u)
+
+#if RTOS_CFG_RR_SLOTS
+/** Per slot, the member that stands for the slot in every pick: the running member while
+    one of the slot runs, otherwise the one to run next. Slot 0 is the idle task. */
+extern rtos_tcb_t *rtos_kernel_slotHead[RTOS_KERNEL_SLOTS_END];
+/** The TCB to run for ready bit \a s. */
+# define RTOS_KERNEL_SLOT_TCB(s)    (rtos_kernel_slotHead[s])
+/** True if the highest ready bit \a hi means a switch away from \a pCur: a slot above the
+    current effective priority, or the current task's own slot when another member has
+    been made its head (a rotation by the tick, rtos_yield or a mutex unlock). The strict
+    comparison against the effective priority stays: a boosted owner at a ceiling c wins
+    its tie with slot c, which the second clause (hi == prio, not effPrio) never undoes. */
+# define RTOS_KERNEL_PREEMPTS(hi, pCur) \
+    ((hi) > (pCur)->effPrio  ||  ((hi) == (pCur)->prio  &&  rtos_kernel_slotHead[hi] != (pCur)))
+/** The bit the fast path leaves out of "a ready task other than the current one is
+    boosted": the current task's own slot's, but only while it is the slot's head. After a
+    rotation or a rerank the bit speaks for the new head, a sibling, which the pick must
+    rank (test_rrboost phase 3). */
+# define RTOS_KERNEL_OWN_BIT(pCur)  (rtos_kernel_slotHead[(pCur)->prio] == (pCur) ? (pCur)->bit : (rtos_taskmask_t)0)
+/** True if \a pT is in the ready set (its slot's ring). */
+# define RTOS_KERNEL_IS_READY(pT)   ((pT)->pRqNext != NULL)
+/** The member of slot \a slot that has waited longest on \a pWaiters (rtos_sync.c). */
+rtos_tcb_t *rtos_kernel_slotWaiter(uint8_t slot, const rtos_taskmask_t *pWaiters);
+/** End the running task \a pCur's turn: on one core move the head of its slot on to the
+    next ready member, if there is one, so that the next pick switches; on SMP mark the turn
+    ended (RTOS_TF2_RR_EXPIRED) so that this core's pick puts \a pCur last in its ring.
+    Interrupts disabled. */
+void rtos_kernel_rrRotate(rtos_tcb_t *pCur);
+/** True if a sibling of the running task \a pCur is ready to take its turn. */
+#if RTOS_CFG_SMP
+# define RTOS_KERNEL_RR_SIBLING_READY(pCur)   ((rtos_kernel_readyMask & (pCur)->bit) != 0)
+#else
+# define RTOS_KERNEL_RR_SIBLING_READY(pCur)   ((pCur)->pRqNext != (pCur))
+#endif
+/** \a pT's effective priority changed while it is in its slot's ring: put it back at its
+    place by rank if it is out of place (rtos_sync.c: a mutex handed over to a waiting
+    sibling and raised to the ceiling behind the head, the head lowered below the member
+    after it, on SMP a running member raised while a boosted sibling holds the head). All of
+    them need two members of one slot boosted at once, or a holder that blocked while
+    holding, which the ceiling protocol rules out: this keeps the fallback in rank order and
+    costs the hot path of a correct system nothing. Interrupts disabled. */
+void rtos_kernel_rrRerank(rtos_tcb_t *pT);
+#else
+# define RTOS_KERNEL_SLOT_TCB(s)    (&rtos_tcbAry[s])
+# define RTOS_KERNEL_PREEMPTS(hi, pCur) ((hi) > (pCur)->effPrio)
+# define RTOS_KERNEL_IS_READY(pT)   (rtos_kernel_readyMask & (pT)->bit)
+# define RTOS_KERNEL_OWN_BIT(pCur)  ((pCur)->bit)
+#endif
+/** True if \a pT is blocked on the object whose waiter mask is \a pW: with one task per
+    bit the bit says so; with slots the siblings share the bit and the pointer decides. */
+#if RTOS_CFG_RR_SLOTS
+# define RTOS_KERNEL_WAITS_ON(pT, pW)   ((pT)->pWaiters == (pW))
+#else
+# define RTOS_KERNEL_WAITS_ON(pT, pW)   (*(pW) & (pT)->bit)
+#endif
+
+/** The task id of a TCB: the priority, unless RTOS_CFG_RR_SLOTS separates the two. The
+    kernel names tasks by it in panics, traces, the mutex owner and the watchdog. */
+#if RTOS_CFG_RR_SLOTS
+# define rtos_kernel_taskId(pT)     ((pT)->id)
+#else
+# define rtos_kernel_taskId(pT)     ((pT)->prio)
+#endif
 
 
 /*
@@ -234,6 +331,19 @@ static inline uint8_t rtos_kernel_loadPercent(rtos_runtime_t idle, rtos_runtime_
     Interrupts disabled. Used by tickless idle. */
 rtos_tick_t rtos_kernel_ticksToNextWake(void);
 
+#if RTOS_CFG_SMP  &&  RTOS_CFG_TICKLESS
+/* Tickless idle with more than one core: only core 0 counts ticks, so it sleeps past the
+   next tick only while every other core is idle (rtos_kernel_tickSleepAllowed, under the
+   lock, from the port's rtos_port_idleSleepTicks), with the lock let go for the sleep; the
+   interrupt that ends another core's idle meanwhile wakes it first and waits until the
+   ticks are counted (rtos_kernel_coreWaking, from the port's interrupt entry under the
+   lock), so that no core ever computes with a tick count that is behind. */
+extern volatile uint8_t rtos_kernel_tickSleeping;               /**< Core 0 sleeps past the next tick. */
+extern volatile uint8_t rtos_kernel_coreAwake[RTOS_PORT_CORES]; /**< Set by a core's interrupt entry, cleared by its idle loop before it sleeps. */
+bool rtos_kernel_tickSleepAllowed(void);
+void rtos_kernel_coreWaking(void);
+#endif
+
 /** Ticks until the first software timer expires; RTOS_FOREVER if none. */
 rtos_tick_t rtos_kernel_timerTicksToNext(void);
 
@@ -284,19 +394,46 @@ rtos_taskFunc_t rtos_kernel_taskStarting(void);
 void *rtos_kernel_taskStartArg(void);
 void rtos_kernel_taskExit(void) __attribute__((noreturn));
 
+#if RTOS_CFG_DYNAMIC_TASKS
+/** rtos_createTask / rtos_createTaskInSlot for rtos_startTask / rtos_startTaskInSlot, which
+    filled the stack with the pattern (RTOS_CFG_STACK_CHECK) before taking the critical
+    section, so that the interrupt-off window does not grow with the stack: the same
+    checks, no fill. */
+void rtos_kernel_createTaskPrefilled(uint8_t prio, rtos_taskFunc_t taskFunc, void *arg, uint8_t *stackArea, size_t stackSize);
+# if RTOS_CFG_RR_SLOTS
+void rtos_kernel_createTaskInSlotPrefilled(uint8_t taskId, uint8_t slot, uint16_t sliceTicks, rtos_taskFunc_t taskFunc, void *arg, uint8_t *stackArea, size_t stackSize);
+# endif
+#endif
+
 /** Bookkeeping of the switch at the end of an interrupt (next task, stack check, trace,
     run time), out of line; the caller then calls rtos_port_switchContext itself. */
 void rtos_kernel_isrPrepareSwitch(uint8_t hi);
 
 /** Set a task's effective priority and keep rtos_kernel_boostedMask in step: the bit
-    is set exactly while effPrio differs from prio. Interrupts disabled. */
+    is set exactly while effPrio differs from prio. With RTOS_CFG_RR_SLOTS the bit is the
+    slot's and says whether the ring's head is boosted (the pick ranks a slot by its
+    head): it changes here only when \a pT is that head, elsewhere when the head changes
+    (rtos_kernel.c, slotBoostHead). A running member on SMP is out of its ring, and the
+    pick ranks it by its own effPrio. Interrupts disabled. */
 RTOS_KERNEL_HOT_INLINE void rtos_kernel_setEffPrio(rtos_tcb_t *pT, uint8_t effPrio)
 {
     pT->effPrio = effPrio;
+#if RTOS_CFG_RR_SLOTS
+    /* A stale head of an empty ring may equal pT: a bit set then is harmless, every reader
+       masks with the ready mask, and the next member in recomputes it. */
+    if(rtos_kernel_slotHead[pT->prio] == pT)
+    {
+        if(effPrio != pT->prio)
+            rtos_kernel_boostedMask |= pT->bit;
+        else
+            rtos_kernel_boostedMask &= (rtos_taskmask_t)~pT->bit;
+    }
+#else
     if(effPrio != pT->prio)
         rtos_kernel_boostedMask |= pT->bit;
     else
         rtos_kernel_boostedMask &= (rtos_taskmask_t)~pT->bit;
+#endif
 }
 
 /** The slow paths of the scheduler and the interrupt tail for the moments when a ready
@@ -315,7 +452,7 @@ void rtos_kernel_isrTailBoosted(void) __attribute__((noinline, cold));
 /** The ISR tail of an SMP build (rtos_kernel.c): the pick for this core, a switch if needed. */
 void rtos_kernel_smpIsrTail(void);
 /** \a pT became ready: let the right core know (nornInternal/nornCore/smp_plan.md). Interrupts disabled. */
-void rtos_kernel_smpKick(rtos_tcb_t *pT, bool mine);
+bool rtos_kernel_smpKick(rtos_tcb_t *pT, bool mine);
 /** The tasks running on some core right now; for tests and diagnostics. */
 rtos_taskmask_t rtos_kernel_getRunningMask(void);
 #endif
@@ -339,17 +476,17 @@ RTOS_KERNEL_HOT_INLINE void rtos_kernel_isrTailInline(void)
            tested first: no ceiling held anywhere is the common case (scheduleInline
            explains). */
         if(rtos_kernel_boostedMask != 0
-           &&  (rtos_kernel_readyMask & rtos_kernel_boostedMask & (rtos_taskmask_t)~pCur->bit) != 0)
+           &&  (rtos_kernel_readyMask & rtos_kernel_boostedMask & (rtos_taskmask_t)~RTOS_KERNEL_OWN_BIT(pCur)) != 0)
         {
             rtos_kernel_isrTailBoosted();
             return;
         }
         {
             const uint8_t hi = rtos_kernel_highestBit(rtos_kernel_readyMask);
-            if(hi > pCur->effPrio)
+            if(RTOS_KERNEL_PREEMPTS(hi, pCur))
             {
                 rtos_kernel_isrPrepareSwitch(hi);
-                RTOS_PORT_SWITCH_HOOK(&rtos_tcbAry[hi]);
+                RTOS_PORT_SWITCH_HOOK(RTOS_KERNEL_SLOT_TCB(hi));
                 rtos_port_switchContext();
             }
         }

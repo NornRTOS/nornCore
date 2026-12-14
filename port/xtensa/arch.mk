@@ -1,8 +1,13 @@
-# Xtensa LX6 architecture (ESP32). Toolchain: Espressif xtensa-esp-elf from crosstool-NG,
-# image and flashing with esptool. No ESP-IDF.
+# Xtensa architecture: ESP32 (LX6) and ESP32-S3 (LX7). Toolchain: Espressif xtensa-esp-elf
+# from crosstool-NG (one toolchain, a wrapper per chip), image and flashing with esptool.
+# No ESP-IDF.
 #
 #   make APP=hello BOARD=esp32 upload PORT=/dev/ttyUSB0
 #   make APP=hello BOARD=esp32 monitor
+#   make APP=tc01 BOARD=esp32s3 sim
+#
+# The ESP32-S3 is nornInternal/nornCore/port_plan.md step 1: QEMU, the crystal clock, one
+# core, no code in flash; steps 2 and 3 bring the PLL, flash code, both cores and OTA.
 
 ifeq ($(BOARD),esp32)
   # CPU_MHZ: 40 (crystal, as the ROM leaves it) or 80, 160, 240 from the PLL
@@ -16,6 +21,28 @@ ifeq ($(BOARD),esp32)
     APB_HZ = 80000000UL
   endif
   CHIP    = esp32
+  SOC_CFLAGS   =
+  IMAGE_OFFSET = 0x1000            # where the ROM loader reads the image
+  MEMLD_FLASH  = mem_flash.ld
+  ROMLD        = esp32_rom.ld
+else ifeq ($(BOARD),esp32s3)
+  CPU_MHZ ?= 40
+  F_CPU   = $(CPU_MHZ)000000UL
+  APB_HZ  = 40000000UL
+  CHIP    = esp32s3
+  SOC_CFLAGS   = -DPORT_SOC_ESP32S3=1
+  IMAGE_OFFSET = 0x0
+  MEMLD_FLASH  = mem_esp32s3_flash.ld
+  ROMLD        = esp32s3_rom.ld
+  ifneq ($(FLASH_OBJS),)
+    $(error ESP32-S3: code in flash (FLASH_OBJS) comes with port_plan.md step 2)
+  endif
+  ifeq ($(OTA),1)
+    $(error ESP32-S3: the OTA build comes with port_plan.md step 3)
+  endif
+  ifneq ($(AMP_CORE1)$(AMP_CORE),)
+    $(error ESP32-S3: the second core comes with port_plan.md step 3)
+  endif
 else
   $(error port/xtensa/arch.mk does not know BOARD '$(BOARD)')
 endif
@@ -56,9 +83,9 @@ FLASH_BASE ?= 0x80000
 endif
 
 CFLAGS  = -std=c99 -pedantic -Wall -Wextra -Wshadow -Wundef -Wstrict-prototypes \
-          -Os -g $(CORE) -mlongcalls -DF_CPU=$(F_CPU) -DHAL_APB_HZ=$(APB_HZ) $(INC) \
+          -Os -g $(CORE) -mlongcalls -DF_CPU=$(F_CPU) -DHAL_APB_HZ=$(APB_HZ) $(SOC_CFLAGS) $(INC) \
           -ffunction-sections -fdata-sections -fno-common -MMD -MP
-ASFLAGS = $(CORE) -mlongcalls -DF_CPU=$(F_CPU) -DHAL_APB_HZ=$(APB_HZ) $(INC) -x assembler-with-cpp -g -MMD -MP
+ASFLAGS = $(CORE) -mlongcalls -DF_CPU=$(F_CPU) -DHAL_APB_HZ=$(APB_HZ) $(SOC_CFLAGS) $(INC) -x assembler-with-cpp -g -MMD -MP
 LDFLAGS = $(CORE) -nostartfiles -nostdlib -Wl,--gc-sections -Wl,-T,$(LDS) -Wl,-Map,$(TARGET).map $(MOD_LDFLAGS)
 LDLIBS  = -lc -lgcc
 ifeq ($(OTA),1)
@@ -71,8 +98,12 @@ endif
 # that image is built first with the core 1 layout and embedded in the core 0 image.
 ifdef AMP_CORE1
   MEMLD = mem_core0.ld
+  SOC_CFLAGS += -DPORT_AMP_CORE=0
 else ifeq ($(AMP_CORE),1)
   MEMLD = mem_core1.ld
+  SOC_CFLAGS += -DPORT_AMP_CORE=1      # the APP CPU's own image: its fatal handler records into the shared window
+else ifeq ($(CHIP),esp32s3)
+  MEMLD = mem_esp32s3_single.ld
 else
   MEMLD = mem_single.ld
 endif
@@ -81,11 +112,11 @@ endif
 # symbols, plus the generated lists of what the modules put in flash, IRAM and DRAM.
 # Each entry of FLASH_OBJS is a file name pattern of an object (*tc09_flash.o) or of an
 # archive (*libnet80211.a, every member); the *_SECTIONS lists name input sections.
-$(LDS): port/xtensa/$(MEMLD) port/xtensa/mem_flash.ld port/xtensa/esp32.ld port/xtensa/esp32_rom.ld $(MOD_LD) $(MAKEFILE_LIST)
+$(LDS): port/xtensa/$(MEMLD) port/xtensa/$(MEMLD_FLASH) port/xtensa/esp32.ld port/xtensa/$(ROMLD) $(MOD_LD) $(MAKEFILE_LIST)
 	@mkdir -p $(BUILD)
 	cat port/xtensa/$(MEMLD) > $@
-	sed 's/@FLASH_BASE@/$(FLASH_BASE)/g' port/xtensa/mem_flash.ld >> $@
-	cat port/xtensa/esp32.ld port/xtensa/esp32_rom.ld $(MOD_LD) | sed "s|@LD_DIR@|$(abspath $(BUILD))|g" >> $@
+	sed 's/@FLASH_BASE@/$(FLASH_BASE)/g' port/xtensa/$(MEMLD_FLASH) >> $@
+	cat port/xtensa/esp32.ld port/xtensa/$(ROMLD) $(MOD_LD) | sed "s|@LD_DIR@|$(abspath $(BUILD))|g" >> $@
 	@: > $(BUILD)/ld_flash_text.ld; for p in $(FLASH_OBJS); do case $$p in *.a) p="$$p:";; esac; echo "$$p(.literal .literal.* .text .text.*)" >> $(BUILD)/ld_flash_text.ld; done
 	@for p in $(FLASH_SECTIONS); do echo "*($$p)" >> $(BUILD)/ld_flash_text.ld; done
 	@: > $(BUILD)/ld_flash_rodata.ld; for p in $(FLASH_OBJS); do case $$p in *.a) p="$$p:";; esac; echo "$$p(.rodata .rodata.* .srodata .srodata.*)" >> $(BUILD)/ld_flash_rodata.ld; done
@@ -152,7 +183,7 @@ $(TARGET).elf: $(LDS)
 # EXTRA_CFLAGS=-DTC_TOLERANCE_PERMILLE=30 (tools/test_all.sh does).
 QEMU_ESP    ?= $(HOME)/dev/tools/qemu-esp
 sim: $(TARGET).bin $(TARGET).flash.bin
-	QEMU_ESP=$(QEMU_ESP) $(ESP_PYTHON) tools/qemu_run.py $< $(or $(SIM_SECONDS),30) $(TARGET).flash.bin@$(FLASH_BASE)
+	QEMU_ESP=$(QEMU_ESP) $(ESP_PYTHON) tools/qemu_run.py -M $(CHIP) $< $(or $(SIM_SECONDS),30) $(TARGET).flash.bin@$(FLASH_BASE)
 
 ifeq ($(OTA),1)
 # The selector at 0x1000, the slot table (copy 0, copy 1 erased), slot A's two images.
@@ -161,7 +192,7 @@ upload: $(TARGET).bin $(TARGET).flash.bin $(SEL_BIN) $(OTA_TABLE)
 	$(ESPTOOL) --chip $(CHIP) --port $(PORT) --baud 460800 write-flash 0x1000 $(SEL_BIN) 0xE000 $(OTA_TABLE) 0x10000 $< $(FLASH_BASE) $(TARGET).flash.bin
 else
 upload: $(TARGET).bin $(TARGET).flash.bin
-	$(ESPTOOL) --chip $(CHIP) --port $(PORT) --baud 460800 write-flash 0x1000 $< $(FLASH_BASE) $(TARGET).flash.bin
+	$(ESPTOOL) --chip $(CHIP) --port $(PORT) --baud 460800 write-flash $(IMAGE_OFFSET) $< $(FLASH_BASE) $(TARGET).flash.bin
 endif
 
 monitor:

@@ -25,7 +25,11 @@
  */
 rtos_tcb_t *rtos_kernel_releaseHighestWaiter(rtos_taskmask_t *pWaiters)
 {
+#if RTOS_CFG_RR_SLOTS
+    rtos_tcb_t * const pT = rtos_kernel_slotWaiter(rtos_kernel_highestBit(*pWaiters), pWaiters);
+#else
     rtos_tcb_t * const pT = &rtos_tcbAry[rtos_kernel_highestBit(*pWaiters)];
+#endif
 
     RTOS_ASSERT(*pWaiters != 0  &&  pT != &rtos_tcbAry[RTOS_IDLE_TASK]);
     RTOS_ASSERT(pT->pWaiters == pWaiters);              /* makeReady clears the bit via it */
@@ -154,7 +158,18 @@ void rtos_mutexInit(rtos_mutex_t *pMutex, uint8_t ceilingPrio)
 #if RTOS_CFG_RUNTIME_STATS >= 2
     pMutex->contended = 0;
 #endif
+#if RTOS_MUTEX_CORES
+    pMutex->cores = 0;
+#endif
 }
+
+
+#if RTOS_MUTEX_CORES
+uint8_t rtos_mutexCores(const rtos_mutex_t *pMutex)
+{
+    return pMutex->cores;
+}
+#endif
 
 
 /**
@@ -170,18 +185,23 @@ RTOS_KERNEL_HOT_INLINE bool lockInner(rtos_mutex_t *pMutex, rtos_tick_t timeout)
     bool owned = true;
 
     RTOS_ASSERT(pCur->prio != RTOS_IDLE_TASK);
-    RTOS_ASSERT(pMutex->owner != pCur->prio);           /* Not recursive. */
+    RTOS_ASSERT(pMutex->owner != rtos_kernel_taskId(pCur));   /* Not recursive. */
     RTOS_ASSERT(pMutex->ceiling >= pCur->prio);         /* Ceiling misconfigured. */
+#if RTOS_MUTEX_CORES
+    pMutex->cores |= rtos_getAffinity(rtos_kernel_taskId(pCur));   /* rtos_mutexCores: one core in a correct system */
+#endif
 
     if(pMutex->owner == RTOS_NO_TASK)
     {
-        pMutex->owner = pCur->prio;
+        pMutex->owner = rtos_kernel_taskId(pCur);
         pMutex->savedPrio = pCur->effPrio;
-#if RTOS_CFG_DYNAMIC_TASKS
+#if RTOS_KERNEL_MUTEX_HELD
         ++ pCur->mutexHeld;
 #endif
         if(pMutex->ceiling > pCur->effPrio)
+        {
             rtos_kernel_setEffPrio(pCur, pMutex->ceiling);
+        }
     }
     else
     {
@@ -212,8 +232,8 @@ RTOS_KERNEL_HOT_INLINE bool lockInner(rtos_mutex_t *pMutex, rtos_tick_t timeout)
                     if(pO->waitKind != RTOS_WAIT_MUTEX)
                         break;
                     owner = ((const rtos_mutex_t *)pO->pWaitObj)->owner;
-                    if(owner == pCur->prio)
-                        rtos_panic(RTOS_PANIC_DEADLOCK, pCur->prio, pMutex->owner);
+                    if(owner == rtos_kernel_taskId(pCur))
+                        rtos_panic(RTOS_PANIC_DEADLOCK, rtos_kernel_taskId(pCur), pMutex->owner);
                 }
             }
 
@@ -222,7 +242,7 @@ RTOS_KERNEL_HOT_INLINE bool lockInner(rtos_mutex_t *pMutex, rtos_tick_t timeout)
             if(rtos_kernel_blockOn(RTOS_WAIT_MUTEX, pMutex, timeout)  &&  timeout != RTOS_FOREVER)
                 owned = false;                              /* timed out: the tick took our bit out */
             else
-                RTOS_ASSERT(pMutex->owner == pCur->prio);
+                RTOS_ASSERT(pMutex->owner == rtos_kernel_taskId(pCur));
     
         }
     }
@@ -255,13 +275,24 @@ void rtos_mutexUnlock(rtos_mutex_t *pMutex)
     rtos_tcb_t * const pCur = rtos_kernel_current();
     const rtos_port_cs_t cs = rtos_port_enterCritical();
 
-    RTOS_ASSERT(pMutex->owner == pCur->prio);
+    RTOS_ASSERT(pMutex->owner == rtos_kernel_taskId(pCur));
 
     /* LIFO unlock order is required when holding several mutexes. */
     RTOS_ASSERT(pMutex->savedPrio <= pCur->effPrio);
     rtos_kernel_setEffPrio(pCur, pMutex->savedPrio);
-#if RTOS_CFG_DYNAMIC_TASKS
+#if RTOS_KERNEL_MUTEX_HELD
     -- pCur->mutexHeld;
+#endif
+#if RTOS_CFG_RR_SLOTS
+    if(pCur->mutexHeld == 0  &&  (pCur->flags2 & RTOS_TF2_RR_PENDING) != 0)
+    {
+        pCur->flags2 &= (uint8_t)~RTOS_TF2_RR_PENDING;  /* the turn that ended while holding: rotate now */
+        rtos_kernel_rrRotate(pCur);
+    }
+#if !RTOS_CFG_SMP
+    if(pCur->pRqNext->effPrio != pCur->pRqNext->prio)
+        rtos_kernel_rrRerank(pCur);         /* lowered at the head below a boosted sibling? */
+#endif  /* on SMP the running task is out of its ring: the pick ranks it against the head */
 #endif
 
     if(pMutex->waiters != 0)
@@ -269,13 +300,24 @@ void rtos_mutexUnlock(rtos_mutex_t *pMutex)
         /* Hand over to the highest waiter. It owns the mutex from this moment, so it runs
            at the ceiling from this moment: no task below the ceiling may get in between. */
         rtos_tcb_t * const pNext = rtos_kernel_releaseHighestWaiter(&pMutex->waiters);
-        pMutex->owner = pNext->prio;
+        pMutex->owner = rtos_kernel_taskId(pNext);
         pMutex->savedPrio = pNext->effPrio;
-#if RTOS_CFG_DYNAMIC_TASKS
+#if RTOS_KERNEL_MUTEX_HELD
         ++ pNext->mutexHeld;
 #endif
         if(pMutex->ceiling > pNext->effPrio)
+        {
             rtos_kernel_setEffPrio(pNext, pMutex->ceiling);
+#if RTOS_CFG_RR_SLOTS
+            rtos_kernel_rrRerank(pNext);    /* made ready last in its ring, now ranks above siblings */
+#endif
+#if RTOS_CFG_SMP
+            /* The wake-up above offered pNext to the cores at its old rank, and the core
+               it may run on could have kept a task that ranks below the ceiling: offer it
+               again. The schedule below is this core's only. */
+            rtos_kernel_smpKick(pNext, true);
+#endif
+        }
     }
     else
         pMutex->owner = RTOS_NO_TASK;

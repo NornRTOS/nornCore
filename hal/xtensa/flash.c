@@ -25,6 +25,13 @@
 #include "flash.h"
 #include "rtos.h"
 
+#if defined(PORT_SOC_ESP32S3)
+/* The ESP32-S3 variant (ROM addresses esp32s3_rom.ld, the chip descriptor behind
+   rom_spiflash_legacy_data, Cache_Suspend_ICache around the operation) comes with
+   nornInternal/nornCore/port_plan.md step 2, on the board; nothing of this file is
+   built for the S3 until then. */
+#else
+
 /* ROM: esp_rom_spiflash_* . Results: 0 ok, 1 error, 2 timeout. */
 extern int esp_rom_spiflash_read(uint32_t src, uint32_t *pDest, int32_t len);
 extern int esp_rom_spiflash_write(uint32_t dest, const uint32_t *pSrc, int32_t len);
@@ -175,3 +182,4 @@ bool hal_flashEraseBlock(uint8_t block)
     end(cs);
     return ok;
 }
+#endif  /* PORT_SOC_ESP32S3 */

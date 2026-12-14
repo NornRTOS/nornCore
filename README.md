@@ -6,8 +6,8 @@ of the bTool brewing controller, whose application lives in applications/bTool.
 
 ## Licence
 
-Business Source License 1.1 with the Additional Use Grant in LICENSE.md (Tenforward AB);
-third-party components in THIRD_PARTY_LICENSES.md.
+Apache License 2.0 (LICENSE.md, NOTICE), Tenforward AB; third-party components in
+THIRD_PARTY_LICENSES.md.
 
 ## Layout
 
@@ -20,10 +20,12 @@ third-party components in THIRD_PARTY_LICENSES.md.
                    tick timer, stack preparation, and arch.mk with the toolchain, the
                    boards of that architecture and the image/sim/upload rules
     port/avr/      ATmega2560 and ATmega328P
-    port/xtensa/   ESP32 (Xtensa LX6): port_start.S (entry), port_vectors.S (vector table
-                   with the window handlers), port_context.S (context switch, interrupt
-                   entry), port_esp32.c (interrupt matrix, CCOMPARE0 tick, time base),
-                   esp32.ld (ROM loadable image, no bootloader)
+    port/xtensa/   ESP32 (Xtensa LX6) and ESP32-S3 (LX7): port_start.S (entry),
+                   port_vectors.S (vector table with the window handlers), port_context.S
+                   (context switch, interrupt entry), port_esp32.c (interrupt matrix,
+                   CCOMPARE0 tick, time base), esp32.ld (ROM loadable image, no
+                   bootloader); the chips' addresses in soc_esp32.h and soc_esp32s3.h,
+                   their memory layouts in mem_*.ld, their ROM symbols in *_rom.ld
     port/host/     Linux port on ucontext, used by the unit tests only; RTOS_HOST_CORES
                    gives it a thread per core, a kernel spinlock and IPIs (nornInternal/nornCore/smp_plan.md)
     hal/           drivers with one API for all architectures: uart.h (polled transmit,
@@ -42,7 +44,10 @@ third-party components in THIRD_PARTY_LICENSES.md.
 
 Adding an architecture means a new port/<arch>/ and hal/<arch>/ plus one line in the
 Makefile mapping its boards to the architecture. The kernel and the generic HAL are not
-touched; porting.md in the nornDocs repository describes the port interface.
+touched. port/CONTRACT.md says what a port must have to count as one (Base) and what it
+may add (FPU, tickless, stack guard, SMP, AMP, sleep, updates), each proven by the tests
+it names, with a table of where the ports stand; porting.md in the nornDocs repository
+describes how the port interface is built.
 
 ## Build
 
@@ -72,9 +77,26 @@ compiler's MCU macros.
     esp32      ESP32-D0WDQ6, dual core Xtensa LX6, 520 KB RAM, 4 MB flash. NodeMCU-32S
                style devkit with CP2102 on /dev/ttyUSB0, LED on GPIO2. CPU_MHZ=240 by
                default from the PLL (port_clock.c); 40, 80 and 160 work as well.
+    esp32s3    ESP32-S3 (WROOM-1 module, DevKitC-1), dual core Xtensa LX7, 512 KB RAM.
+               In Espressif's QEMU so far (make APP=tc01 BOARD=esp32s3 sim): one core,
+               the 40 MHz crystal as the ROM leaves it, no code in flash, no deep sleep,
+               no OTA; the board, the PLL, flash code and both cores are the next steps
+               (nornInternal/nornCore/port_plan.md). The ROM reads the image at flash
+               offset 0x0. LED: GPIO2 on the header (the kit's own LED is an RGB WS2812).
+    blackpill_f401  WeAct's Black Pill, STM32F401CCU6: Cortex-M4F r0p1 at 84 MHz (PLL on
+               the 25 MHz crystal), 64 KB SRAM, 256 KB flash, the 32.768 kHz crystal for
+               the RTC. The Cortex-M port (port/arm, soc_stm32f4.c); the console is the
+               board's USB-C as CDC-ACM (usb_hw_dwc2.h) and `make upload` goes through the
+               ROM's DFU loader without buttons (1200 baud). hal/flash.h on sectors 1-2,
+               hal/power.h with Stop and Standby. nornRTOS boards/blackpill_f401/README.md.
+    netduinoplus2  QEMU's Netduino Plus 2 (STM32F405, M4F): the same port as its test
+               bench, `make sim`; a variant for what the model lacks (no RCC or IWDG,
+               SysTick as the only timer interrupt to rely on, PORT_SOC_STM32F4_QEMU).
 
 The ESP32 image is loaded by the ROM directly into IRAM/DRAM from flash offset 0x1000; no
-second stage bootloader, no ESP-IDF, no FreeRTOS. Code that does not fit the 128 KB of
+second stage bootloader, no ESP-IDF, no FreeRTOS. The ESP32-S3 shares the whole port:
+port.h, the vectors, the context switch and port_esp32.c are Xtensa, the two chips differ
+in addresses and a few sequences (soc_esp32.h, soc_esp32s3.h, `#if PORT_SOC_ESP32S3`). Code that does not fit the 128 KB of
 IRAM can run from flash through the cache: the objects and archives an application or a
 module names in FLASH_OBJS (and functions marked RTOS_PORT_FLASH_TEXT) go to a second
 image at FLASH_BASE (0x80000), which `upload` writes too and `sim` places in the QEMU
@@ -100,16 +122,20 @@ EXTRA_CFLAGS=-DTC_TOLERANCE_PERMILLE=30. The single precision FPU is switched la
 between tasks: only tasks that use floating point pay for it, and interrupt handlers must
 not use it (see port/xtensa/port.h).
 
-Both cores: an application can run a second nornOS image on the APP CPU (AMP, one kernel
-instance per core, nothing shared but an 8 KB window). `AMP_CORE1 = <dir>` in app.mk names
-a sub-application built with the core 1 memory layout (port/xtensa/mem_core1.ld) and
-embedded in the core 0 image, which copies it into place and starts the APP CPU at boot
-(rtos_port_startAppCpu). hal/xtensa/amp.c is the link: one ring buffer per direction in
-the shared window, 16 byte messages, the receiver woken by the other core's FROM_CPU
-interrupt. Several tasks of one core may receive: signals that arrive together merge
-into one interrupt, so a receiver that takes a message and leaves more behind wakes the
-next one. tc07 shows it: 200 requests per second answered by core 1, 6 us round trip,
-then 20 bursts of two replies to two receivers of which the first stays busy.
+Both cores: an application can run a second nornOS image on the second core (AMP, one
+kernel instance per core, nothing shared but an 8 KB window), on the ESP32 and on the
+Pico 2 W alike. `AMP_CORE1 = <dir>` in app.mk names a sub-application built with the
+core 1 memory layout (port/xtensa/mem_core1.ld, port/arm/mem_rp2350_core1.ld) and
+embedded in the core 0 image, which copies it into place and starts core 1 at boot
+(rtos_port_startAppCpu). hal/amp.c is the link: one ring buffer per direction in the
+shared window, 16 byte messages, the receiver woken by the other core's cross-core
+interrupt (the ESP32's FROM_CPU, the RP2350's doorbell). Several tasks of one core may
+receive: signals that arrive together merge into one interrupt, so a receiver that takes
+a message and leaves more behind wakes the next one. A core without a console (the
+RP2350's core 1) leaves the record of a fatal exception at the top of the window instead
+of printing it, and core 0 reads it with amp_coreFault (tc23). tc07 shows it: 200 requests per
+second answered by core 1, 6 us round trip on both chips, then 20 bursts of two replies
+to two receivers of which the first stays busy.
 
 The other way to use both cores is one kernel over them, `RTOS_CFG_SMP 1` in rtos_config.h
 (off by default on two cores): the two highest ranked ready tasks run on the two cores,
@@ -118,7 +144,8 @@ and `rtos_setAffinity` (RTOS_CFG_SMP_AFFINITY) to pin a task to a core, for a dr
 interrupt lives on one core (nornWIFI keeps itself on core 0 and needs the sub option). The one
 thing to look at in an application written for one core: a lower priority task may now
 run at the same instant, so a variable two tasks shared through priority alone needs a
-mutex or a critical section. tc17 is the test, tc10 built with -DRTOS_CFG_SMP=1 the
+mutex or a critical section. tc17 is the test (ESP32 and Pico 2 W: a wake-up across the
+cores takes 8 us on the ESP32, 5 us on the RP2350), tc10 built with -DRTOS_CFG_SMP=1 the
 benchmark (every row on core 0, then the same wake-ups across the cores); the cost is in
 nornInternal/nornCore/measurements/step16-lock.md and step18-tc10-smp.md, the design in nornDocs design.md
 "Several cores".
@@ -185,7 +212,9 @@ with RTOS_PANIC_CONFIG instead of corrupting memory.
   Task 0 is the implicit idle task (the context that called rtos_start). There is no
   time slicing and no round robin: a task runs until it blocks or a higher task becomes
   ready. Why, and how a design that would use round robin elsewhere is written here, is
-  the section "One task per priority" below.
+  the section "One task per priority" below. The option RTOS_CFG_RR_SLOTS turns a
+  priority into a slot that several tasks share round robin, and lifts the task count
+  above 31; off, which is the default, not a byte of it is compiled (same section).
 * 1 kHz tick from a 16 bit timer in CTC mode (RTOS_CFG_TIMER, default timer 3). 32 bit tick
   counter. rtos_waitPeriodic gives drift free periodic tasks with overrun detection.
 * Blocking primitives: rtos_delay, rtos_waitPeriodic, rtos_waitEvents (per task event
@@ -254,8 +283,13 @@ with RTOS_PANIC_CONFIG instead of corrupting memory.
   never scheduled again, slot and stack kept. Returning while holding a ceiling mutex is
   a checked error (RTOS_PANIC_ARGUMENT). With RTOS_CFG_DYNAMIC_TASKS a task also ends
   with rtos_exit, the creator reaps the slot with rtos_reapTask once it is terminated,
-  and rtos_startTask fills a slot while the system runs; these three return an rtos_err_t
-  instead of panicking, since their arguments come from a running system. Nothing is ever
+  and rtos_startTask fills a slot while the system runs (with RTOS_CFG_RR_SLOTS,
+  rtos_startTaskInSlot adds a member to a slot the same way, and a slot's members go on
+  when its first task exits and is reaped); these calls return an rtos_err_t
+  instead of panicking, since their arguments come from a running system, and they fill
+  the stack with the check pattern before their critical section, so a start keeps
+  interrupts off for about a microsecond on the ESP32 whatever the stack's size
+  (nornInternal step24). Nothing is ever
   killed from outside: a task that should stop is told and exits itself. Off (the
   default) the kernel is the static one byte for byte; on, it costs 1 byte per task and
   an increment per mutex lock and unlock (the count that catches an exit with a mutex of
@@ -278,7 +312,7 @@ scheduler is a highest-bit lookup (4 to 20 cycles depending on the CPU), the tas
 the priority (no TCB to find), the ceiling protocol is a comparison, and a woken task is
 handed its item directly because there is exactly one waiter of that rank. That is the
 whole switch of 408 cycles on the ESP32 and 440 on the Mega (tc10) and the kernel of
-6912 bytes on the UNO (tc01). Equal priorities need a FIFO per level, a quantum counted
+6918 bytes on the UNO (tc01). Equal priorities need a FIFO per level, a quantum counted
 in every tick and a scheduling order that depends on history: a different hot path, not
 a feature on top of this one, and one that makes the worst case harder to state.
 
@@ -360,6 +394,59 @@ the one that finishes first is useful earlier. Programs started on demand (a con
 command, a plug-in): dynamic tasks (RTOS_CFG_DYNAMIC_TASKS, rtos_startTask) take and
 return slots at run time, which is how nosh runs programs from the shell.
 
+### Slots: several tasks per priority, time sliced (RTOS_CFG_RR_SLOTS)
+
+When the design above does not fit (code that cannot be made into jobs, a port of an
+application written for equal priorities, or more than 31 tasks), RTOS_CFG_RR_SLOTS 1
+makes a priority a *slot* that several tasks share. Everything about priorities stays:
+the ready set is the bit mask, the pick is the highest bit, the ceiling protocol is the
+comparison, a higher slot preempts at once. Within a slot the members take turns:
+
+* A member runs until it blocks, or for its time slice (ticks) while another member of
+  the slot is ready; then the next ready member runs and it goes last. A member preempted
+  by a higher slot resumes first, with the rest of its turn. rtos_yield() ends a turn.
+* A turn does not end while the member holds a mutex: the unlock ends it. So the ceiling
+  protocol's promise, a holder is never contended, holds within a slot too, and a mutex
+  shared by the members of a slot takes the slot as its ceiling. Should a holder block
+  anyway, the fallback keeps its order: a member raised to a ceiling goes ahead of its
+  siblings in the slot, so an owner at the ceiling never waits behind them.
+* Members of a slot that wait on one object are woken in the order they blocked (FIFO);
+  across slots the priority decides as always.
+* The members beyond the first get ids above RTOS_CFG_NUM_TASKS (RTOS_CFG_NUM_EXTRA_TASKS
+  of them, up to 253 tasks in all), so the task count is no longer bound by the mask.
+  Every call that takes a task id takes a member's id; the watchdog monitors the first
+  member of each slot. At most RTOS_CFG_RR_MAX_GROUP members per slot (default 8), which
+  bounds the only loops the option adds: finding which member of a slot a hand-over wakes.
+* On SMP the members of a slot run in parallel, each on a core the slot's affinity
+  allows (rtos_setAffinity through any member's id): a slot's ring holds the members that
+  are ready and not running, a free core takes the head, and a turn that ends puts the
+  member last. A slot that shares a ceiling mutex among its members is pinned to one core,
+  where the ceiling protocol keeps its guarantees; so pinned, the members take turns as on
+  one core.
+
+    RTOS_TASK(2, worker, NULL, RTOS_STACK_DEFAULT);          /* slot 2, the first member */
+    rtos_setTimeSlice(2, RTOS_MS(5));
+    RTOS_TASK_IN_SLOT(4, 2, RTOS_MS(5), worker, NULL, RTOS_STACK_DEFAULT);   /* id 4 in slot 2 */
+    RTOS_TASK_IN_SLOT(5, 2, RTOS_MS(5), worker, NULL, RTOS_STACK_DEFAULT);
+
+Cost, with the option on and no extra task (tc01 and tc10, nornInternal/nornCore/measurements/step20
+to step23): 1292 bytes of flash on the AVR and 1068 on the ESP32 (nearly half of it the
+rank order of the fallback above and the boosted mask that follows a slot's head), 15 and
+16 bytes per TCB, 2 and 4 bytes per slot. The tick tests the running task's slice (two
+loads and a branch when it has none). The context switch code is unchanged, but the ring
+around it is not free: on the ESP32 a blocking hand-over between tasks costs 50 to 84
+cycles more (the semaphore round trip 408 to 485, notify 418 to 469), an interrupt waking a
+task through a semaphore 153 more (418 to 571), a mutex lock and unlock 49 more (156 to
+205), and a wake-up within a slot of k members walks up to k short loop iterations (25
+instructions each on the AVR, 12 on the ESP32) instead of one lookup. On the Mega 2560 (step25) a switch costs 64 to 99 cycles more (the
+semaphore round trip 442 to 532), an interrupt waking a task through a semaphore 130 more
+(471 to 601) and a mutex lock and unlock 78 more (213 to 291). On the SMP kernel
+(tc10 with -DRTOS_CFG_SMP=1, step22) the option costs 976 bytes of flash, 24 per TCB, 115
+to 160 cycles per switch on one core (the semaphore round trip 1175 to 1319) and under a
+microsecond on a wake-up across the cores; the call pairs that do not switch get 15 to 68
+cycles cheaper, as the pick no longer masks a running set.
+Off, the kernel is byte for byte the one without the option: the build checks it.
+
 ## Primitives
 
     rtos_delay, rtos_waitPeriodic      time; periodic tasks with overrun detection
@@ -368,7 +455,10 @@ return slots at run time, which is how nosh runs programs from the shell.
                                        reader woken at a trigger level (RTOS_CFG_STREAMS)
     rtos_exit, rtos_reapTask, rtos_startTask
                                        tasks that end and slots reused at run time
+                                       (rtos_startTaskInSlot with RTOS_CFG_RR_SLOTS)
                                        (RTOS_CFG_DYNAMIC_TASKS), error codes, no kill
+    rtos_createTaskInSlot, RTOS_TASK_IN_SLOT,  several tasks per priority, time sliced
+    rtos_setTimeSlice, rtos_yield             (RTOS_CFG_RR_SLOTS), ids above 31
     events                             per task flags, wait any/all with timeout
     event groups                       flags shared by tasks, wait any/all, clear on exit
     notifications                      one 16 bit value per task: set, or, count
@@ -406,17 +496,50 @@ easily read as more than it is here:
       waking is a reset)                                              RTOS_RESET_DEEP_SLEEP, POWER_RTC_DATA
                                                                       survives in RTC slow memory (tc19)
 
-So no port sleeps deeper than waiting for the next interrupt at full clock, except the
-ESP32's deep sleep, which is the shape battery nodes take anyway: wake, measure, send,
-sleep. The kernel side of tickless is generic and done (porting.md "Time"); what is
-missing is in the ports: on the AVR a tick source that keeps running in power-save (Timer2
-on a 32 kHz crystal, or an external RTC; the UNO and Mega boards have neither) and on the
-ESP32 light sleep with the RTC timer, which also has to agree with nornWIFI's modem sleep.
-Both are planned with their prerequisites in nornInternal (kernel_plan step 9); a Cortex-M
-port is to put its tick on a timer that survives its stop mode (LPTIM or the RTC, not
-SysTick) from the start.
+    mode                                   RP2350 (Pico 2 W)
+    idle between ticks                     wfi: the CPU waits, clocks run; wakes at every tick
+    tickless (RTOS_CFG_TICKLESS)           yes, ticks only, as on the ESP32; SMP builds too (tc21)
+    light sleep                            yes: power_lightSleep(ms): the crystal, the PLLs and the ring
+                                           oscillator stopped, the CPU waits on the 32 kHz LPOSC until the
+                                           always-on timer's alarm; RAM and the tasks kept, the tick caught
+                                           up; 5-7 ms from the alarm to the task (tc24)
+    deep sleep with RTC wake-up            yes: power_deepSleep(ms): POWMAN powers the core, the XIP cache
+                                           and SRAM bank 0 off and keeps SRAM bank 1 (POWER_RTC_DATA, 4 KB);
+                                           the always-on timer powers it up again, a reset with
+                                           RTOS_RESET_DEEP_SLEEP, 46 ms from the alarm to main() (tc24)
 
-## Boot and update: the OTA build (ESP32)
+    mode                                   STM32F4 (Black Pill F401)
+    idle between ticks                     wfi: the CPU waits, clocks run; wakes at every tick
+    tickless (RTOS_CFG_TICKLESS)           yes, ticks only: TIM5's compare moved past them (tc16)
+    light sleep                            yes: power_lightSleep(ms): Stop with the low power regulator,
+                                           every core clock stopped, the RTC's wake-up timer on the
+                                           32.768 kHz crystal ends it; RAM and the tasks kept, the crystal,
+                                           the PLL, the time base and the tick put back (tc24)
+    deep sleep with RTC wake-up            yes: power_deepSleep(ms): Standby, everything off but the
+                                           backup domain; POWER_RTC_DATA (80 bytes at most) rides in the
+                                           RTC's backup registers; a reset with RTOS_RESET_DEEP_SLEEP (tc24)
+
+With RTOS_CFG_SMP the tick core sleeps past the tick only while the other cores are idle,
+and lets the kernel lock go for the sleep (porting.md "Time", tc21).
+
+So the AVR and ESP32 ports sleep no deeper than waiting for the next interrupt at full
+clock, except the ESP32's deep sleep, which is the shape battery nodes take anyway: wake,
+measure, send, sleep. The RP2350 has both sleeps (one core builds; the radio is the
+application's to stop first, nw_stop). Its always-on timer keeps the time through both
+from the LPOSC, which is measured against the crystal before a sleep (0.1 %; the board's
+runs at 29.8 kHz, nominal 32.768). With the USB console a light sleep costs more than the
+chip's own wake-up: the console is attached afresh (150 ms of detachment inside the
+sleep, the host enumerates it in about half a second), lines printed meanwhile wait in its
+1 KB ring, and the ring does not survive a deep sleep (it lives in SRAM bank 0); a test
+or an application that wants its lines seen gives the host that time (tc24 does). Not
+measured with a current meter yet, so no microampere figures here. The kernel side of
+tickless is generic and done (porting.md "Time"); what is missing is in the other ports:
+on the AVR a tick source that keeps running in power-save (Timer2 on a 32 kHz crystal, or
+an external RTC; the UNO and Mega boards have neither) and on the ESP32 light sleep with
+the RTC timer, which also has to agree with nornWIFI's modem sleep. Both are planned with
+their prerequisites in nornInternal (kernel_plan step 9).
+
+## Boot and update: the OTA build (ESP32, RP2350)
 
 Without it the ROM loads the image from flash offset 0x1000 and the port maps the flash
 code at 0x80000: one image, updated over the cable. `make OTA=1` (nornInternal/nornCore/
@@ -461,14 +584,40 @@ image, SHA-256 over both), erasing each sector just before its first byte and ha
 it goes, `ota_end()` checks the hash and marks the slot as the one to try; after the
 reset the new image calls `ota_confirm()` once it has proven itself, or the selector
 rejects it after three boots. Where the bytes come from is the application's:
-examples/ota in nornRTOS does an HTTP GET straight into ota_write and tools/ota_test.sh
-there runs the update and the roll back on the board (a 403 KB image in 7 to 11 s over
+examples/ota in nornRTOS does an HTTP GET straight into ota_write (and asks again every
+10 s when there is nothing) and tools/ota_test.sh there runs the update and the roll back
+on the ESP32 board (a 403 KB image in 7 to 11 s over
 Wi-Fi, the trial boot's table write 139 ms; a forged image, one signature byte changed,
 is written, rejected at its first boot and rolled back). Next in the plan: flash
 encryption and secure boot through the ROM's eFuses, which turn "the selector checks the
 signature" into "the ROM checks the selector"; not started, since the eFuses are
 irreversible and wait for a board set aside for it. The selector already reads flash
 through the cache window, as encryption requires.
+
+On the Pico 2 W (RP2350) the ROM is the selector: `make OTA=1` (hal/arm/ota.c,
+nornInternal/nornCore/pico2w_plan.md "hal/ota.h på RP2350") puts a partition table in the
+first flash sector (tools/pt_rp2350.py: partitions A and B of 2040 KB as an A/B pair, the
+store at the top as before) and the same image as always into partition A; the QMI's
+address translation maps whichever partition the ROM boots to 0x10000000, so nothing is
+linked differently and the default build is unchanged to the byte. The image file is the
+NOTA header over the flat binary (tools/ota_image.py IMAGE.bin OUT.nota --tbyb, which sets
+the ROM's "try before you buy" flag in its IMAGE_DEF), and `ota_end()` checks hash and
+ed25519 signature itself (Monocypher in the image, 10.7 KB, OTA builds only); a failed
+image loses its first sector, which breaks its block loop. The next `rtos_port_reset()` is
+the ROM's flash update boot of the new partition: the ROM runs it as a trial, the port arms
+the watchdog for 16.7 s, `ota_confirm()` is the ROM's `explicit_buy` (the flag cleared, the
+old partition's first sector erased, the watchdog off), and an image that does not confirm,
+resets, hangs or crashes is rebooted into the old one, which a normal boot prefers over a
+trial. Measured 2026-12-10: a 290 KB image written in 5 to 13 s over Wi-Fi, the trial boot
+to its first line 0.8 s, `explicit_buy` with every interrupt masked (the ROM rewrites the
+running image's first sector, the vector table in it); examples/ota runs unchanged and
+tools/ota_test_pico.sh in nornRTOS runs update, roll back of an image that resets without
+confirming, a forged signature and roll back of an image that hangs. Two ROM findings: the
+datasheet gives the partition table item the code 0x44 (that is ENTRY_POINT's; 0x0a is
+right, from the SDK's picobin.h), and the ROM refused rp2350-arm-s UF2s into these
+partitions, so the UF2 is addressed absolutely (table, image and a blank first sector for
+the other partition in one file). The ROM's own try-before-you-buy watchdog was not seen
+running on the board, hence the port's.
 
 ## Robustness
 
@@ -635,7 +784,8 @@ and after with `tools/measure.sh <label>`; the summaries live in nornInternal/no
 build/measure/<label>/.
 
 tc01..tc06 pass on a real Mega 2560 with the same counters as simavr, on the ESP32 board
-and in QEMU. Not covered yet: a real UNO, and static analysis beyond the compiler warnings
+and in QEMU, and in QEMU's esp32s3 machine (every test but tc05's watchdog stage, which
+that machine's timer model cannot run; nornInternal/nornCore/measurements/step19-esp32s3-qemu.md). Not covered yet: a real UNO, and static analysis beyond the compiler warnings
 (cppcheck is not installed here). .github/workflows-disabled/ci.yml (parked, not run) has the host tests, simavr
 and QEMU. porting.md in nornDocs describes the port interface.
 
@@ -668,6 +818,22 @@ mutex with a ceiling above its priority.
     ram: tcb 42 B/task; sem 4, mutex 4, queue 12, mbox 7, pool 12, timer 18, evgroup 3;
          min stack 96 B; the benchmark tasks use 39-55 B of stack plus what they print with
 
+    blackpill_f401, 84 MHz (2026-12-11)   cycles        time
+    switch (sem give/take, per switch)    297 min       3.5 us    299 avg
+    switch (notify)                       295 min       3.5 us
+    switch (queue, 1 byte item)           362 min       4.3 us
+    isr entry (event to RTOS_ISR body)    40 min        0.5 us    max seen 4.0 us
+    isr -> task (give in ISR to task)     330 min       3.9 us    max seen 6.8 us
+    isr -> task, ceiling held             368 min       4.4 us
+    hw event -> task, best case                         4.7 us
+    api, no switch: critical section 9, sem give+take 124 (ceiling held 126), notify 149,
+                    mutex lock+unlock 179, queue send+recv 305, mbox 199, pool alloc+free
+                    172, evgroup set+wait 156, timer start+stop 124, getTick 29
+    ram: tcb 72 B/task; sem 4, mutex 4, queue 16, mbox 12, pool 20, timer 28, evgroup 4;
+         min stack 512 B
+    tc04 (the USB console, 1 us resolution): switch 3 us per round trip, interrupt latency
+         max 3 us, jitter 0
+
 Stack per task (tc11, bytes left on the stack by the kernel and the port; the task's own
 frames come on top). An interrupt lands on the stack of the running task, so every task
 needs the "interrupted" figure plus its own use; the ESP32 figures are from QEMU, which
@@ -678,6 +844,7 @@ is exact for stack use:
     mega2560   34            38               44                          96
     esp32      192           192              336                         512   (board)
     esp32      300           300              336                         512   (QEMU)
+    blackpill_f401  136      136              304 (336 blocked, tc12)     512   (board)
 
 The "only blocks" figure is 192 on the board when no interrupt happens to land on the
 task during its short runs and 300 when one does (the 112 byte exception frame plus the
@@ -784,26 +951,34 @@ nothing, and a heavy parallel build on the host can even fail their latency limi
     tc05   panic, reset and recovery: application panic, stack overflow, late task,
            starved idle; the stage survives each reset and the record is checked
     tc06   floating point kept in registers across preemption, lazy FPU on the ESP32
-    tc07   ESP32 only: a second nornOS instance on the APP CPU answering requests over
+    tc07   ESP32, Pico 2 W: a second nornOS instance on core 1 answering requests over
            the shared memory link (ONLY_BOARDS in app.mk keeps it off the AVR boards)
     tc08   heap, event groups, suspend/resume and tickless idle together
     tc09   ESP32 only: code and constants running from flash through the cache
     tc10   kernel benchmark in cycles: API cost, switch, ISR entry and ISR-to-task latency,
-           RAM per object (Mega and ESP32; the UNO lacks the free timers)
+           RAM per object (Mega, ESP32, Pico 2 W, Black Pill F401; the UNO lacks the free timers)
+           -DTC10_START=1 adds the rtos_startTask rows (a stack of 512, 1024 and 4096 bytes)
+           and rtos_reapTask
     tc11   stack need per task: what a task that only blocks, one that is woken from an
            interrupt and one that is interrupted while running leave on their stacks
     tc12   the same on top of a call chain 0..32 frames deep, in four phases: the chain
            alone, preempted at the bottom, blocking at the bottom, floating point at the
-           bottom (Mega and ESP32)
+           bottom (Mega, ESP32, Pico 2 W, Black Pill F401)
+           -DTC12_START=1 starts and reaps a task with a 1 KB stack under the probe, and the
+           entry latency shows what a start keeps interrupts off for
     tc13   dynamic tasks under the watchdog and the stack monitor: a supervisor starts,
            waits for and reaps a worker over and over (rtos_exit on even cycles, a return
            on odd ones) while a contender fights for the worker's mutex; about 640 cycles
            in 3 s on every board, TC13_STOP_AFTER_MS=3600000ul is the soak (ESP32,
            2026-11-15: 771429 cycles in an hour, no error)
-    tc17   ESP32: the SMP kernel on both cores (RTOS_CFG_SMP, affinity): a task woken by
+           tc13+rr (tools/test_all.sh, TEST_VARIANTS): the same with round robin slots
+    tc17   ESP32, Pico 2 W: the SMP kernel on both cores (RTOS_CFG_SMP, affinity): a task woken by
            the interrupt on core 0 runs on core 1, tasks move between the cores, a mutex is
-           handed over between them, tasks are suspended from the other core; board and QEMU
-    tc18   ESP32: the hardware stack guard (RTOS_CFG_STACK_GUARD): a store into the bottom
+           handed over between them, tasks are suspended from the other core; board and QEMU.
+           Built with -DRTOS_CFG_RR_SLOTS=1 (tc17+rr in tools/test_all.sh) the low slot has
+           three members that must run on both cores, two at a time, and share the slot
+    tc18   ESP32, Pico 2 W, Black Pill F401: the hardware stack guard (RTOS_CFG_STACK_GUARD;
+           a data breakpoint, an MPU region of Armv8-M or Armv7-M): a store into the bottom
            32 bytes of the running task's stack is RTOS_PANIC_STACK_OVERFLOW at that
            instruction (the PC in arg2), another task's bottom is not, a store just above
            the window is not; board and QEMU
@@ -811,7 +986,32 @@ nothing, and a heavy parallel build on the host can even fail their latency limi
            reset cause RTOS_RESET_DEEP_SLEEP, a record in RTC slow memory (POWER_RTC_DATA)
            intact, the sleep length by the RTC clock within 5 %; board only, QEMU has no
            sleep controller
-    tc16   ESP32: tickless idle at 100 Hz with a wake-up source that is not the tick: the
+    tc20   Pico 2 W, ESP32: hal/flash.h in an SMP build: core 0 erases, writes and verifies a block
+           round after round while core 1 contends for the kernel lock without pause; the
+           other core is parked for every operation (in SRAM on the Pico, stalled in hardware
+           on the ESP32), also when it is waiting for the lock; both blocks are put back
+           afterwards; board only
+    tc21   ESP32, Pico 2 W: tickless idle in an SMP build: core 0 sleeps past the tick only
+           while core 1 is idle and lets the lock go for the sleep; an interrupt on core 1
+           has core 0 count the ticks first, checked as a delay measured in microseconds
+           from core 1; board and QEMU
+    tc22   Pico 2 W: SysTick in an SMP build: the per core exception enters through the
+           same lock and switch epilogue as the NVIC lines, on either core, measured as
+           the time from the interrupt to the task it wakes; board only
+    tc23   Pico 2 W, ESP32: the fault record of core 1 in an AMP build: core 1 faults on
+           purpose (a BusFault, a LoadProhibited) and core 0 reads cause, PC, the faulting
+           address and the registers from the shared window (hal/amp.h, amp_coreFault);
+           board only
+    tc24   Pico 2 W, Black Pill F401: the sleeps of hal/power.h: three light sleeps of 300 ms (the always-on
+           timer and the tick must agree, the console must come back), then three deep
+           sleeps of 2 s, each wake-up a reset with RTOS_RESET_DEEP_SLEEP, the record in
+           POWER_RTC_DATA intact and the always-on timer saying about 2 s; board only
+    tc25   Black Pill F401, Pico 2 W: hal/flash.h on one core over two boots: block 1
+           erased, written in pieces (one from a misaligned buffer) and verified three
+           times, the misaligned and out of range calls refused, block 0 untouched, the
+           ticks of the stall caught up; a pattern written before a restart is found after
+           it, and the block saved in .noinit is written back; board only
+    tc16   ESP32, Pico 2 W, Black Pill F401: tickless idle at 100 Hz with a wake-up source that is not the tick: the
            missed ticks are counted before the interrupt's handler runs, a delay started
            right after such a wake-up lasts its full length, tick count, getTimeUs and the
            cycle counter agree after 10 s (audit findings R3 and R4)

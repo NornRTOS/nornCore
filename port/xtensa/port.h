@@ -2,7 +2,7 @@
 #define RTOS_PORT_INCLUDED
 /**
  * @file port.h
- * Xtensa LX6 (ESP32) port of the kernel: critical sections, types and constants the
+ * Xtensa LX6/LX7 (ESP32, ESP32-S3) port of the kernel: critical sections, types and constants the
  * kernel needs. Startup is in port_start.S, the vector table in port_vectors.S, hardware
  * setup and the port functions in port_esp32.c.
  *
@@ -97,17 +97,18 @@
 #else
 # define RTOS_PORT_RUNTIME_HZ   F_CPU
 #endif
-/** Frames printed after a fatal exception (port_esp32.c, port_vectors.S), SMP builds. */
+/** Frames printed after a fatal exception (port_esp32.c, port_vectors.S), SMP builds and
+    the APP CPU's image of an AMP build (whose fault record takes the registers kept). */
 #ifndef PORT_FATAL_TRACE_DEPTH
-# if RTOS_CFG_SMP
+# if RTOS_CFG_SMP  ||  (defined(PORT_AMP_CORE)  &&  PORT_AMP_CORE == 1)
 #  define PORT_FATAL_TRACE_DEPTH 10
 # else
 #  define PORT_FATAL_TRACE_DEPTH 0
 # endif
 #endif
-#if RTOS_CFG_SMP && RTOS_CFG_TICKLESS
-# error RTOS_CFG_TICKLESS with RTOS_CFG_SMP is not implemented (the tick stays on core 0, every tick)
-#endif
+/* RTOS_CFG_TICKLESS with RTOS_CFG_SMP: the tick stays on core 0, which sleeps past it only
+   while core 1 is idle and lets the lock go for the sleep; core 1's interrupt entry has
+   core 0 count the ticks first (rtos_kernel.h, rtos_kernel_coreWaking; since 2026-12-09). */
 #define RTOS_PORT_CYCLES_PER_TICK   (F_CPU / RTOS_CFG_TICK_HZ)
 
 /** nsau gives the leading zero count in one instruction. */
@@ -337,7 +338,7 @@ extern uint32_t rtos_port_ipiSent[RTOS_PORT_CORES], rtos_port_ipiTaken[RTOS_PORT
     and above 0x3FFE4350 is free for an application only in a one core image; an SMP
     image must not keep anything there that lives across rtos_start (nornWIFI's spare
     heap begins here in SMP builds). */
-#define RTOS_PORT_ROM_APP_CPU_END   0x3FFE8000ul
+#define RTOS_PORT_ROM_APP_CPU_END   SOC_ROM_APP_CPU_END
 
 /** Halt the other core in hardware (RTC_CNTL stall) until rtos_port_resumeOtherCore(),
     for an operation the other core must not run beside: the flash write with the cache
@@ -348,6 +349,9 @@ extern uint32_t rtos_port_ipiSent[RTOS_PORT_CORES], rtos_port_ipiTaken[RTOS_PORT
     stall is immediate and needs no handler on the other side. */
 void rtos_port_stallOtherCore(void);
 void rtos_port_resumeOtherCore(void);
+/** In a wait that spins masked without the lock (the kernel's wait for the tick core):
+    nothing to do here, the stall is hardware. */
+static inline void rtos_port_spinHook(void) { }
 #else
 /** Cycles of all completed ticks plus the cycles since the last tick boundary. Inline
     and an addition only: it is read at every context switch. Interrupts masked. */
@@ -401,11 +405,20 @@ uint32_t rtos_port_fpuSwitchCount(void);
 void rtos_port_startAppCpu(const uint8_t *image, uint32_t size);
 
 /** Raise the FROM_CPU interrupt of the other core (source 24 for the PRO CPU, 25 for the
-    APP CPU); the receiver clears it with rtos_port_ackCrossCore. */
+    APP CPU); the receiver clears it with rtos_port_ackCrossCore. The link of hal/amp.c
+    attaches its handler to this core's FROM_CPU interrupt with rtos_port_attachCrossCore
+    (CPU interrupt 13, level 1). */
+#define RTOS_PORT_AMP               1
 void rtos_port_signalOtherCore(void);
 void rtos_port_ackCrossCore(void);
-#define RTOS_PORT_SRC_FROM_CPU0     24u
-#define RTOS_PORT_SRC_FROM_CPU1     25u
+void rtos_port_attachCrossCore(rtos_port_isr_t handler);
+#define RTOS_PORT_SRC_FROM_CPU0     SOC_SRC_FROM_CPU0
+#define RTOS_PORT_SRC_FROM_CPU1     SOC_SRC_FROM_CPU1
+/** Order this core's memory accesses against the other core's (memw). */
+static inline void rtos_port_barrier(void)
+{
+    __asm__ __volatile__ ("memw" : : : "memory");
+}
 
 /** Unhandled exception or interrupt; prints the cause on UART0 and halts. */
 void rtos_port_fatal(uint32_t cause, uint32_t epc, uint32_t vaddr) __attribute__((noreturn));

@@ -15,6 +15,14 @@
 #include "power.h"
 #include "port_regs.h"
 
+#if defined(PORT_AMP_CORE)  &&  PORT_AMP_CORE == 1
+/* The APP CPU's image of an AMP pair: the sleep is the PRO CPU's (hal/power.h, "Two cores"). */
+typedef int power_app_cpu_unused_t;
+#elif defined(PORT_SOC_ESP32S3)
+/* The S3's sleep registers differ (rtc_sleep.c for the esp32s3); deep sleep on the S3
+   is nornInternal/nornCore/port_plan.md step 2, with the board and the current meter. */
+#else
+
 
 /*
  * Defines
@@ -169,3 +177,4 @@ void power_deepSleep(uint32_t ms)
     for(;;)
         __asm__ __volatile__ ("waiti 0");               /* the wake-up is a reset */
 }
+#endif  /* PORT_SOC_ESP32S3 */

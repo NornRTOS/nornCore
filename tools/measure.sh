@@ -32,6 +32,9 @@ SUFFIX=${EXTRA_CFLAGS:+-extra}
 export EXTRA_CFLAGS
 test -d "$NORN_INTERNAL" || { echo "nornInternal not found at $NORN_INTERNAL; set NORN_INTERNAL=<path>"; exit 1; }
 mkdir -p "$OUT" "$NORN_INTERNAL/nornCore/measurements"
+# Every EXTRA_CFLAGS value builds in the same -extra directories and make does not see a
+# changed flag, so a run with other flags would measure the previous run's objects: start clean.
+[ -n "$SUFFIX" ] && [ "${REUSE:-0}" != 1 ] && rm -rf build/*"$SUFFIX"
 
 clean_log() { sed 's/\x1b\[[0-9;]*m//g' | tr -d '\r' | sed 's/\.\.$//'; }
 

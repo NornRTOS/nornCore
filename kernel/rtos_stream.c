@@ -122,7 +122,7 @@ uint16_t rtos_streamWrite(rtos_stream_t *pS, const void *p, uint16_t n, rtos_tic
             }
             {
                 rtos_tcb_t * const pCur = rtos_pCurrent;
-                RTOS_CHECK(pS->writers == 0, pCur->prio, pS->writers);   /* one writer */
+                RTOS_CHECK(pS->writers == 0, rtos_kernel_taskId(pCur), pS->writers);   /* one writer */
                 pS->writers |= pCur->bit;
                 pCur->pWaiters = &pS->writers;
                 (void)rtos_kernel_blockOn(RTOS_WAIT_STREAM_WRITE, pS, left);
@@ -167,7 +167,7 @@ uint16_t rtos_streamRead(rtos_stream_t *pS, void *p, uint16_t n, rtos_tick_t tim
     if(pS->count < pS->trigger  &&  timeout != RTOS_NO_WAIT)
     {
         rtos_tcb_t * const pCur = rtos_pCurrent;
-        RTOS_CHECK(pS->readers == 0, pCur->prio, pS->readers);         /* one reader */
+        RTOS_CHECK(pS->readers == 0, rtos_kernel_taskId(pCur), pS->readers);         /* one reader */
         pS->readers |= pCur->bit;
         pCur->pWaiters = &pS->readers;
         (void)rtos_kernel_blockOn(RTOS_WAIT_STREAM_READ, pS, timeout);

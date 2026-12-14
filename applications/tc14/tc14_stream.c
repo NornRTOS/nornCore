@@ -141,7 +141,9 @@ static void slowReader(void *arg)
             tc_expect("consumer read everything but the last burst", isrBytes - aBytes <= 8u * 4u);
             tc_expect("consumer woken per trigger, not per burst", _aReads <= isrWrites / 3u);
             tc_expectRange("bErrors", _bErrors, 0, 0);
-            tc_expectRange("bRead", _bRead, ms / 2u * 7u / 2u, ms / 2u * 7u);
+            /* One read per 2 ms period, 7 bytes each; one period more when the start tick
+               and the first wake straddle a tick boundary (seen in QEMU, ESP32-S3). */
+            tc_expectRange("bRead", _bRead, ms / 2u * 7u / 2u, ms / 2u * 7u + 7u);
             /* The writer is higher than this reader: it refilled the room this read made
                before the read returned, and sits blocked on the full stream again. */
             tc_expect("writer kept the stream full", rtos_streamCount(&_b) >= 50u);

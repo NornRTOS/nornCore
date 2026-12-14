@@ -28,6 +28,9 @@
 # define RTOS_HOST_CORES        1
 #endif
 #define RTOS_PORT_CORES         RTOS_HOST_CORES
+#if defined(RTOS_CFG_STACK_GUARD) && RTOS_CFG_STACK_GUARD
+# error "port/host: no hardware stack guard (port/CONTRACT.md: never a silent no-op)"
+#endif
 #define RTOS_PORT_SMP           (RTOS_HOST_CORES > 1)     /* spinlock, IPI, core start: below */
 #define RTOS_PORT_SMP_DEFAULT   (RTOS_PORT_CORES > 2u)
 #ifndef RTOS_CFG_SMP

@@ -89,12 +89,17 @@
 #endif
 
 /** The second configuration word: the options whose default comes from the port (cores,
-    SMP, affinity). Checked by rtos_init() only with RTOS_CFG_SMP, since none of them
-    changes the layout of anything otherwise. */
+    SMP, affinity, the slot options). Checked by rtos_init() only with RTOS_CFG_SMP or
+    RTOS_CFG_RR_SLOTS, since none of them changes the layout of anything otherwise. */
 #define RTOS_CONFIG_SIGNATURE2                                                      \
     ( (uint32_t)(RTOS_CFG_SMP != 0)                                                 \
     | ((uint32_t)(RTOS_CFG_SMP_AFFINITY != 0) << 1)                                 \
-    | ((uint32_t)(RTOS_PORT_CORES & 15u) << 2) )
+    | ((uint32_t)(RTOS_PORT_CORES & 15u) << 2)                                      \
+    | ((uint32_t)(RTOS_CFG_RR_SLOTS != 0) << 6)                                     \
+    | ((uint32_t)(RTOS_CFG_NUM_EXTRA_TASKS & 0xFFu) << 7)                           \
+    | ((uint32_t)(RTOS_CFG_RR_MAX_GROUP & 0xFFu) << 15) )
+/** The builds that pass the second word. */
+#define RTOS_CONFIG_SIGNATURE2_USED     (RTOS_CFG_SMP || RTOS_CFG_RR_SLOTS)
 
 /**
  * @defgroup rtos_defs Constants and types
@@ -113,8 +118,10 @@
 /** Task id of the implicit idle task. Priority 0, always ready. */
 #define RTOS_IDLE_TASK          0u
 
-/** Number of tasks including the idle task. */
-#define RTOS_NUM_TASKS          (RTOS_CFG_NUM_TASKS + 1u)
+/** Number of task control blocks: the idle task, the tasks 1..RTOS_CFG_NUM_TASKS and,
+    with RTOS_CFG_RR_SLOTS, the extra members of slots (ids RTOS_CFG_NUM_TASKS + 1 and
+    up). Every task id is below it. */
+#define RTOS_NUM_TASKS          (RTOS_CFG_NUM_TASKS + 1u + RTOS_CFG_NUM_EXTRA_TASKS)
 
 /** Pseudo task id meaning "no task". */
 #define RTOS_NO_TASK            0xFFu
@@ -154,6 +161,16 @@
         RTOS_STACK(rtos_stack_##fn, stackSize);                                 \
         rtos_createTask((prio), (fn), (arg), rtos_stack_##fn, (stackSize));     \
     } while(0)
+
+#if RTOS_CFG_RR_SLOTS
+/** RTOS_TASK() for an extra member of a slot (RTOS_CFG_RR_SLOTS): the stack and the
+    rtos_createTaskInSlot() call in one line. @p fn is pasted into the stack's name. */
+#define RTOS_TASK_IN_SLOT(id, slot, slice, fn, arg, stackSize)                  \
+    do {                                                                        \
+        RTOS_STACK(rtos_stack_##fn, stackSize);                                 \
+        rtos_createTaskInSlot((id), (slot), (slice), (fn), (arg), rtos_stack_##fn, (stackSize)); \
+    } while(0)
+#endif
 /** @} */
 
 /** Timeout value meaning "wait forever". */
@@ -194,10 +211,18 @@
 /** Static initializer for a counting semaphore with an upper limit. */
 #define RTOS_SEM_INIT_MAX(initialCount, maxCount)  { (initialCount), (maxCount), 0, 0 }
 
+/** The mutex keeps the set of cores its lockers may run on (rtos_mutexCores): with SMP and
+    affinity, as a statistic. The ceiling protocol protects within one core only, so a
+    ceiling mutex shared by tasks that may run on different cores is a configuration
+    error that this field shows before any contention does. */
+#define RTOS_MUTEX_CORES    (RTOS_CFG_SMP  &&  RTOS_CFG_SMP_AFFINITY  &&  RTOS_CFG_RUNTIME_STATS >= 2)
+
 /** Static initializer for a ceiling mutex. The ceiling is the highest priority of any task
     that will ever lock the mutex. Start with RTOS_MUTEX_INIT_ANY and lower the ceiling only
     when a measurement shows the holder delaying a task with a deadline. */
-#if RTOS_CFG_RUNTIME_STATS >= 2
+#if RTOS_MUTEX_CORES
+# define RTOS_MUTEX_INIT(ceilingPrio)   { (ceilingPrio), RTOS_NO_TASK, 0, 0, 0, 0 }
+#elif RTOS_CFG_RUNTIME_STATS >= 2
 # define RTOS_MUTEX_INIT(ceilingPrio)   { (ceilingPrio), RTOS_NO_TASK, 0, 0, 0 }
 #else
 # define RTOS_MUTEX_INIT(ceilingPrio)   { (ceilingPrio), RTOS_NO_TASK, 0, 0 }
@@ -285,6 +310,9 @@ typedef struct rtos_mutex
     rtos_taskmask_t waiters;    /**< Fallback only: tasks blocked if ceiling was too low. */
 #if RTOS_CFG_RUNTIME_STATS >= 2
     uint16_t contended;         /**< Locks that found the mutex held (saturating); 0 in a correct system. */
+#endif
+#if RTOS_MUTEX_CORES
+    uint8_t cores;              /**< Cores the lockers so far may run on: one bit in a correct system. */
 #endif
 } rtos_mutex_t;
 
@@ -500,9 +528,10 @@ typedef struct rtos_taskInfo
  */
 void rtos_initChecked(uint32_t configSignature);
 
-#if RTOS_CFG_SMP
+#if RTOS_CONFIG_SIGNATURE2_USED
 /**
- * @brief rtos_initChecked() with the second configuration word (RTOS_CFG_SMP builds).
+ * @brief rtos_initChecked() with the second configuration word (RTOS_CFG_SMP and
+ *        RTOS_CFG_RR_SLOTS builds).
  *
  * @param configSignature2
  *     RTOS_CONFIG_SIGNATURE2 as the application sees it; a mismatch is RTOS_PANIC_CONFIG
@@ -532,7 +561,7 @@ void rtos_initChecked2(uint32_t configSignature, uint32_t configSignature2);
  *
  * @see rtos_createTask(), rtos_start()
  */
-#if RTOS_CFG_SMP
+#if RTOS_CONFIG_SIGNATURE2_USED
 # define rtos_init()    rtos_initChecked2(RTOS_CONFIG_SIGNATURE, RTOS_CONFIG_SIGNATURE2)
 #else
 # define rtos_init()    rtos_initChecked(RTOS_CONFIG_SIGNATURE)
@@ -594,6 +623,74 @@ void rtos_createTask( uint8_t prio
                     , uint8_t *stackArea
                     , size_t stackSize
                     );
+
+#if RTOS_CFG_RR_SLOTS
+/**
+ * @brief Creates a task as another member of an existing priority slot (RTOS_CFG_RR_SLOTS).
+ *
+ * A slot is a priority 1..RTOS_CFG_NUM_TASKS. Its primary task has the slot as its id
+ * (rtos_createTask()); this call adds a member with an id of its own, from
+ * RTOS_CFG_NUM_TASKS + 1 to RTOS_CFG_NUM_TASKS + RTOS_CFG_NUM_EXTRA_TASKS, that runs at
+ * the slot's priority. The members of a slot share the CPU round robin: a member runs
+ * until it blocks, or for @p sliceTicks ticks while another member is ready, then the
+ * next ready member gets its turn (rtos_yield() ends a turn early). A member preempted
+ * by a higher slot resumes first, with the rest of its turn. A turn does not end while
+ * the member holds a mutex (the unlock ends it): the ceiling protocol's promise that a
+ * holder is never contended holds within a slot too, so a mutex shared by the members of
+ * one slot takes the slot as its ceiling. The primary member gets a slice with
+ * rtos_setTimeSlice(); 0 means it runs until it blocks.
+ *
+ * Among the members of a slot that wait on one object, the one that has waited longest is
+ * woken first (FIFO); across slots the priority decides as always. Everything that takes
+ * a task id (events, notifications, suspend, the task info) takes a member's id; the
+ * watchdog monitors primary tasks only.
+ *
+ * @param taskId
+ *     The member's id, RTOS_CFG_NUM_TASKS + 1 .. RTOS_NUM_TASKS - 1, not in use.
+ * @param slot
+ *     The priority the member runs at, 1..RTOS_CFG_NUM_TASKS. The slot may have up to
+ *     RTOS_CFG_RR_MAX_GROUP members, the primary included, which need not exist.
+ * @param sliceTicks
+ *     Ticks per turn while a sibling is ready; 0: the member runs until it blocks.
+ * @param taskFunc, arg, stackArea, stackSize
+ *     As for rtos_createTask(), with the same trimming and the same checks.
+ *
+ * @pre rtos_init() has been called; called from main() before rtos_start().
+ * @post The member is ready, last in its slot's turn order.
+ *
+ * @warning Checked (RTOS_PANIC_ARGUMENT): the id or the slot out of range, the id in use,
+ *          the group full, a NULL function or stack, a stack below the minimum.
+ *
+ * @see RTOS_TASK_IN_SLOT(), rtos_setTimeSlice(), rtos_yield(), rtos_createTask()
+ */
+void rtos_createTaskInSlot( uint8_t taskId
+                          , uint8_t slot
+                          , uint16_t sliceTicks
+                          , rtos_taskFunc_t taskFunc
+                          , void *arg
+                          , uint8_t *stackArea
+                          , size_t stackSize
+                          );
+
+/**
+ * @brief Sets a task's time slice (RTOS_CFG_RR_SLOTS): ticks per turn while a sibling in
+ *        its slot is ready; 0 lets it run until it blocks. The current turn starts over.
+ *
+ * @param taskId  Any task, 1 .. RTOS_NUM_TASKS - 1.
+ * @param sliceTicks  The slice in ticks.
+ * @warning Checked: @p taskId out of range panics with RTOS_PANIC_ARGUMENT.
+ */
+void rtos_setTimeSlice(uint8_t taskId, uint16_t sliceTicks);
+
+/**
+ * @brief Ends the current task's turn (RTOS_CFG_RR_SLOTS): the next ready member of its
+ *        slot runs, and this task is last in the slot's order with a fresh slice.
+ *
+ * Nothing happens when no sibling is ready, in the idle task, or while the task holds a
+ * mutex (the unlock ends the turn then). Task context only.
+ */
+void rtos_yield(void);
+#endif
 
 /**
  * @brief Starts the tick and the scheduler; never returns.
@@ -994,6 +1091,26 @@ void rtos_mutexInit(rtos_mutex_t *pMutex, uint8_t ceilingPrio);
  * @see rtos_getMutexContended()
  */
 uint16_t rtos_mutexContended(const rtos_mutex_t *pMutex);
+
+#if RTOS_MUTEX_CORES
+/**
+ * @brief The cores the tasks that have locked \a pMutex may run on, as a mask.
+ *
+ * The ceiling protocol keeps a mutex uncontended only among tasks on one core, so every
+ * ceiling mutex should be locked by tasks pinned to the same core (rtos_setAffinity()):
+ * more than one bit here names a mutex that breaks that rule, whether or not it has been
+ * contended yet. With RTOS_CFG_SMP, RTOS_CFG_SMP_AFFINITY and RTOS_CFG_RUNTIME_STATS 2.
+ *
+ * @param pMutex
+ *     The mutex.
+ *
+ * @return The OR of the lockers' affinity masks since rtos_mutexInit() or the static
+ *         initializer; 0 if never locked.
+ *
+ * @see rtos_mutexContended(), rtos_setAffinity()
+ */
+uint8_t rtos_mutexCores(const rtos_mutex_t *pMutex);
+#endif
 
 /**
  * @brief The same count over every mutex of the system.
@@ -1997,7 +2114,8 @@ void rtos_resumeFromIsr(uint8_t taskId);
  * - rtos_reapTask() turns a terminated slot into an unused one. The stack belongs to the
  *   caller again from that moment.
  * - rtos_startTask() is rtos_createTask() for a running system: it fills an unused slot,
- *   and the new task runs at once if it is the highest ready task.
+ *   and the new task runs at once if it is the highest ready task. With RTOS_CFG_RR_SLOTS
+ *   rtos_startTaskInSlot() adds a member to a slot the same way.
  *
  * The one who created a task is the one who reaps it, when rtos_getTaskInfo() reports
  * RTOS_TASK_TERMINATED. A task that should end on request is told with a notification or
@@ -2067,9 +2185,9 @@ rtos_err_t rtos_reapTask(uint8_t taskId);
  * rtos_createTask() with the same arguments and the same rules for the stack, done under
  * a critical section and followed by a scheduling decision: a new task above the caller
  * runs before this call returns. The slot must be unused: a terminated task is reaped
- * first. With RTOS_CFG_STACK_CHECK the stack is filled with the pattern inside the
- * critical section, so a large stack keeps interrupts masked for its length (about 20 us
- * for 4 KB on the ESP32).
+ * first. With RTOS_CFG_STACK_CHECK the stack is filled with the pattern before the
+ * critical section, so the interrupt-off window of a start does not grow with the stack
+ * (the fill of 4 KB is about 1300 cycles on the ESP32, outside it).
  *
  * @return RTOS_OK; RTOS_ERR_BUSY if the slot is in use; RTOS_ERR_ARG for a priority out
  *         of range, a NULL function or stack, or a stack below RTOS_STACK_MIN after
@@ -2087,6 +2205,39 @@ rtos_err_t rtos_startTask( uint8_t prio
                          , uint8_t *stackArea
                          , size_t stackSize
                          );
+
+#if RTOS_CFG_RR_SLOTS
+/**
+ * @brief Add a member to a slot while the scheduler runs (RTOS_CFG_RR_SLOTS).
+ *
+ * rtos_createTaskInSlot() for a running system, as rtos_startTask() is rtos_createTask():
+ * the same arguments and stack rules, under a critical section, followed by a scheduling
+ * decision. The id must be an unused extra id (above RTOS_CFG_NUM_TASKS). The member joins
+ * the slot's ring and takes its turns at once; the slot's primary need not be running: a
+ * primary that exited and was reaped leaves its members in the slot, and rtos_startTask()
+ * on the slot's id puts a primary back among them. A member ends and is reaped like any
+ * task (rtos_exit(), rtos_reapTask() with its id); it is not monitored by the watchdog.
+ *
+ * @return RTOS_OK; RTOS_ERR_BUSY if the id is in use or the slot's group is full
+ *         (RTOS_CFG_RR_MAX_GROUP, the primary counted); RTOS_ERR_ARG for an id that is not
+ *         an extra id, a slot out of range, a NULL function or stack, or a stack below
+ *         RTOS_STACK_MIN after alignment; RTOS_ERR_CONTEXT from an interrupt on a port
+ *         that can tell.
+ *
+ * @par Context
+ *     Task or the idle task.
+ *
+ * @see rtos_createTaskInSlot() for the parameters, rtos_startTask()
+ */
+rtos_err_t rtos_startTaskInSlot( uint8_t taskId
+                               , uint8_t slot
+                               , uint16_t sliceTicks
+                               , rtos_taskFunc_t taskFunc
+                               , void *arg
+                               , uint8_t *stackArea
+                               , size_t stackSize
+                               );
+#endif
 
 /**
  * @brief Name of an error code, for a message.
@@ -2319,8 +2470,11 @@ uint8_t rtos_getCoreLoad(uint8_t core);
  * with its peripheral. Nothing balances load: the scheduler still runs the highest
  * ranked ready tasks, each on a core its mask allows.
  *
+ * With RTOS_CFG_RR_SLOTS the affinity is the slot's: setting it through any member's id
+ * sets it for every member, and the members run one at a time on a core the mask allows.
+ *
  * @param taskId
- *     1 to RTOS_CFG_NUM_TASKS (checked).
+ *     1 to RTOS_CFG_NUM_TASKS (checked); with RTOS_CFG_RR_SLOTS also an extra member's id.
  * @param coreMask
  *     At least one bit, none above RTOS_PORT_CORES - 1 (checked).
  *
