@@ -664,7 +664,10 @@ What the kernel does when things go wrong, all optional per configuration:
                        task instead of the tick interrupt, so they may use the whole API.
     trace              RTOS_CFG_TRACE: rtos_traceHook at switches, blocks, wake-ups, timer
                        callbacks and panics; hal/trace.c keeps a ring buffer with time
-                       stamps that rtos_panicHook can dump.
+                       stamps of the run time counter, and trace_dump prints it in the
+                       NTRACE text format (hal/trace.h): one line per event, a header
+                       with the clock, an END line with a sum. nornForge turns a dump
+                       into a Trace Compass timeline.
     log classes        hal/log.h: LOG_P/E/W/I/D(statements) and LOGS_x("text") write a
                        line `I (12345) text` on the console UART when the class is within
                        `log_level` (INFO at start; set by the application, by nornSHELL's

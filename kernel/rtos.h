@@ -113,7 +113,7 @@
  */
 
 /** Version string of the kernel. */
-#define RTOS_VERSION            "2.0.0-dev"
+#define RTOS_VERSION            "0.98.2"
 
 /** Task id of the implicit idle task. Priority 0, always ready. */
 #define RTOS_IDLE_TASK          0u

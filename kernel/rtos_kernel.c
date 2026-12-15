@@ -1801,6 +1801,7 @@ bool rtos_waitPeriodic(rtos_tick_t period)
         pCur->wakeAt = pCur->periodBase;
         pCur->waitKind = RTOS_WAIT_PERIODIC;
         insertTimed(pCur);
+        RTOS_TRACE(RTOS_TRACE_BLOCK, rtos_kernel_taskId(pCur), RTOS_WAIT_PERIODIC);
         READY_REMOVE(pCur);
         rtos_kernel_schedule();
         pCur->waitKind = RTOS_WAIT_NONE;
